@@ -1,0 +1,8 @@
+{
+  "milestone_id": "m1",
+  "name": "Vulnerable Baseline & Deterministic Seed 721308",
+  "depends_on": [],
+  "expected_baseline_tests": "fail_non_zero",
+  "seed": 721308,
+  "counts": {"agencies": 4, "deals": 32, "subjects": 400, "rtb_rows": 3200}
+}

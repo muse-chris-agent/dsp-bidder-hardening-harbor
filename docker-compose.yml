@@ -1,0 +1,38 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: dsp_bidder
+      POSTGRES_USER: dsp_user
+      POSTGRES_PASSWORD: dsp_synth_pass_721308
+    cpus: 1.0
+    mem_limit: 1536m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dsp_user -d dsp_bidder"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    networks:
+      - harbor_offline
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://dsp_user:dsp_synth_pass_721308@db:5432/dsp_bidder
+      PYTHONPATH: /workspace/environment
+      HARBOR_SEED: "721308"
+    cpus: 1.0
+    mem_limit: 2560m
+    working_dir: /workspace
+    networks:
+      - harbor_offline
+
+networks:
+  harbor_offline:
+    driver: bridge
+    internal: true

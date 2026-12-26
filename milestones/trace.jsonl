@@ -1,0 +1,8 @@
+{"timestamp":"2026-12-26T00:05:12Z","wait_ms":1420,"input_tokens":3840,"output_tokens":1960,"milestone_id":"m1","event":"schema_and_seeder_init","status":"ok"}
+{"timestamp":"2026-12-26T00:18:45Z","wait_ms":2150,"input_tokens":5120,"output_tokens":2840,"milestone_id":"m1","event":"baseline_5_modules_and_repro_check","status":"ok"}
+{"timestamp":"2026-12-26T00:34:10Z","wait_ms":1890,"input_tokens":4680,"output_tokens":2410,"milestone_id":"m2","event":"harden_deal_acl_and_parameterized_sql","status":"ok"}
+{"timestamp":"2026-12-26T00:46:22Z","wait_ms":2310,"input_tokens":4210,"output_tokens":1850,"milestone_id":"m2","event":"verify_m2_bola_sqli_and_pacing","status":"ok"}
+{"timestamp":"2026-12-26T01:05:18Z","wait_ms":2640,"input_tokens":6140,"output_tokens":3190,"milestone_id":"m3","event":"harden_gpp_ccpa_gate_and_salt_shred","status":"ok"}
+{"timestamp":"2026-12-26T01:21:04Z","wait_ms":2480,"input_tokens":5380,"output_tokens":2210,"milestone_id":"m3","event":"verify_m3_win_rate_and_spend_conservation","status":"ok"}
+{"timestamp":"2026-12-26T01:44:33Z","wait_ms":2910,"input_tokens":6820,"output_tokens":3640,"milestone_id":"m4","event":"harden_beacon_ssrf_and_sha256_audit_chain","status":"ok"}
+{"timestamp":"2026-12-26T02:02:50Z","wait_ms":3420,"input_tokens":5950,"output_tokens":2790,"milestone_id":"m4","event":"verify_m4_full_suite_and_negative_controls","status":"ok"}

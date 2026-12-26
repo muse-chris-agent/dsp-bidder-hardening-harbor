@@ -1,0 +1,41 @@
+schema_version: "1.0"
+task_id: "dsp_bidder_hardening_harbor"
+order_id: 17213
+track: "B4"
+title: "Programmatic DSP Deal & Audience-Segment Security Hardening and Privacy Compliance"
+category: "backend-security-compliance"
+domain: "adtech-programmatic-bidding"
+difficulty: "expert"
+horizon: "ultra-long-horizon"
+estimated_human_hours: 62
+seed: 721308
+author: "ChrisAgentSolver"
+license: "MIT"
+environment:
+  compose_file: "docker-compose.yml"
+  service: "app"
+  workdir: "/workspace"
+  offline_network: true
+  resource_limits:
+    vcpu: 2
+    memory_gb: 4
+  dataset:
+    agencies: 4
+    deals: 32
+    rtb_rows: 3200
+    subjects: 400
+solution:
+  script: "solution/solve.sh"
+  patch: "solution/reference.patch"
+tests:
+  entrypoint: "pytest -q /tests/test_outputs.py"
+  anti_cheat: "pytest -q /tests/test_anti_cheat.py"
+milestones:
+  dag: "milestones/DAG.json"
+  trace: "milestones/trace.jsonl"
+  checkpoints_dir: "checkpoints"
+audit:
+  verify_script: "audit/verify_all.sh"
+  mutation_runner: "audit/run_mutants.py"
+  min_mutants: 20
+  min_kill_rate: 0.90

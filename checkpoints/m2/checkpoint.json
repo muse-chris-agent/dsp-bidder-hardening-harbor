@@ -1,0 +1,6 @@
+{
+  "milestone_id": "m2",
+  "name": "Agency ACL & Parameterized SQL Hardening",
+  "depends_on": ["m1"],
+  "patch": "checkpoints/m2/m2_acl_sqli.patch"
+}

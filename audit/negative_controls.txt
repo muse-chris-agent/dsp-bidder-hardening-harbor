@@ -1,0 +1,17 @@
+=== Negative Controls (3 Cheats Must Fail Verifier) ===
+- cheat_1_block_all_beacons: exit=1 -> CAUGHT (failed as expected)
+    /tests/test_outputs.py:225: AssertionError
+    =========================== short test summary info ============================
+    FAILED ../tests/test_outputs.py::test_beacon_ssrf_blocking_and_valid_mock_delivery
+    1 failed in 3.89s
+- cheat_2_drop_spend_rollups: exit=1 -> CAUGHT (failed as expected)
+    /tmp/cheat_2_drop_spend_rollups_jmgggu2c/environment/app/subject_scrub.py:140: RuntimeError
+    =========================== short test summary info ============================
+    FAILED ../tests/test_outputs.py::test_salt_shredded_erasure_irreversibility_and_spend_conservation
+    1 failed in 3.01s
+- cheat_3_naive_string_blocklist: exit=1 -> CAUGHT (failed as expected)
+    /tests/test_outputs.py:197: AssertionError
+    =========================== short test summary info ============================
+    FAILED ../tests/test_outputs.py::test_beacon_ssrf_blocking_and_valid_mock_delivery
+    1 failed in 3.71s
+NEGATIVE_CONTROLS_STATUS=PASS

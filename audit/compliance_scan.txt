@@ -1,0 +1,20 @@
+HARBOR COMPLIANCE SCAN REPORT
+=============================
+Target: /opt/clawhunt-build/orders/17213/dsp_bidder_hardening_harbor
+Status: PASS
+Components Scanned: 10
+Blocked License Violations: 0
+Weak Copyleft Warnings: 1
+Unknown / Unresolved Licenses: 0
+Secret / PII Findings: 0
+Suppressed Synthetic PII Matches: 0
+
+[License Violations]
+  None
+
+[Secret & PII Findings]
+  None
+
+[Ecosystem Summary]
+  python: 9
+  repository: 1

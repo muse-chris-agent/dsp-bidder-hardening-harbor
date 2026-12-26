@@ -1,0 +1,25 @@
+{
+  "fixture_sha256": "de731db8b046b17d947b6e23b97df4b0459bc8596e55afab8b5de967d7e9494c",
+  "runs": [
+    {
+      "agencies": 4,
+      "deals": 32,
+      "fixture_sha256": "de731db8b046b17d947b6e23b97df4b0459bc8596e55afab8b5de967d7e9494c",
+      "rtb_rows": 3200,
+      "run": 1,
+      "seed": 721308,
+      "subjects": 400
+    },
+    {
+      "agencies": 4,
+      "deals": 32,
+      "fixture_sha256": "de731db8b046b17d947b6e23b97df4b0459bc8596e55afab8b5de967d7e9494c",
+      "rtb_rows": 3200,
+      "run": 2,
+      "seed": 721308,
+      "subjects": 400
+    }
+  ],
+  "seed": 721308,
+  "status": "PASS"
+}

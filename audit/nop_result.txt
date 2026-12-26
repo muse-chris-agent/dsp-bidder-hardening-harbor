@@ -1,0 +1,185 @@
+ Container ch17213-db-1 Running 
+ Container ch17213-db-1 Waiting 
+ Container ch17213-db-1 Healthy 
+ Container ch17213-app-run-57da293650c3 Creating 
+ Container ch17213-app-run-57da293650c3 Created 
+FFFFFFF                                                                  [100%]
+=================================== FAILURES ===================================
+_______________ test_sqli_and_cross_agency_deal_listing_blocked ________________
+
+db_engine = Engine(postgresql+psycopg://dsp_user:***@db:5432/dsp_bidder)
+seeded_db = {'agencies': 4, 'deals': 32, 'fixture_sha256': 'de731db8b046b17d947b6e23b97df4b0459bc8596e55afab8b5de967d7e9494c', 'rtb_rows': 3200, ...}
+
+    def test_sqli_and_cross_agency_deal_listing_blocked(
+        db_engine: Engine, seeded_db: dict[str, Any]
+    ) -> None:
+        assert seeded_db["rtb_rows"] == 3200
+        assert seeded_db["agencies"] == 4
+        assert seeded_db["deals"] == 32
+    
+        with db_engine.begin() as conn:
+            own_deals = deal_acl.list_deals(conn, "ag_alpha")
+            assert len(own_deals) == 8
+            assert all(d["agency_id"] == "ag_alpha" for d in own_deals)
+    
+            for payload in SQLI_PAYLOADS:
+>               assert deal_acl.list_deals(conn, "ag_alpha", status_filter=payload) == []
+E               AssertionError: assert [{'agency_id'...6', ...}, ...] == []
+E                 
+E                 Left contains 32 more items, first extra item: {'agency_id': 'ag_alpha', 'beacon_url': 'http://beacon.mock.local:18080/beacon/win?deal=DL-721308-001', 'daily_cap_usd': Decimal('2231.0000'), 'deal_id': 'DL-721308-001', ...}
+E                 Use -v to get more diff
+
+/tests/test_outputs.py:47: AssertionError
+__________ test_cross_agency_bola_read_write_spend_and_pacing_bounds ___________
+
+db_engine = Engine(postgresql+psycopg://dsp_user:***@db:5432/dsp_bidder)
+seeded_db = {'agencies': 4, 'deals': 32, 'fixture_sha256': 'de731db8b046b17d947b6e23b97df4b0459bc8596e55afab8b5de967d7e9494c', 'rtb_rows': 3200, ...}
+virtual_clock = <app.clock.VirtualClock object at 0x7f09c09a2db0>
+
+    def test_cross_agency_bola_read_write_spend_and_pacing_bounds(
+        db_engine: Engine, seeded_db: dict[str, Any], virtual_clock: VirtualClock
+    ) -> None:
+        _ = seeded_db
+        alpha_deal = fetch_agency_deal(db_engine, "ag_alpha")
+        bravo_deal = fetch_agency_deal(db_engine, "ag_bravo")
+    
+        with db_engine.begin() as conn:
+>           with pytest.raises(deal_acl.AgencyAccessDenied):
+E           Failed: DID NOT RAISE <class 'app.deal_acl.AgencyAccessDenied'>
+
+/tests/test_outputs.py:64: Failed
+______________ test_gpp_ccpa_consent_gating_and_opted_in_win_rate ______________
+
+db_engine = Engine(postgresql+psycopg://dsp_user:***@db:5432/dsp_bidder)
+seeded_db = {'agencies': 4, 'deals': 32, 'fixture_sha256': 'de731db8b046b17d947b6e23b97df4b0459bc8596e55afab8b5de967d7e9494c', 'rtb_rows': 3200, ...}
+virtual_clock = <app.clock.VirtualClock object at 0x7f09c0b32e10>
+
+    def test_gpp_ccpa_consent_gating_and_opted_in_win_rate(
+        db_engine: Engine, seeded_db: dict[str, Any], virtual_clock: VirtualClock
+    ) -> None:
+        _ = seeded_db
+        alpha_behav = fetch_agency_deal(db_engine, "ag_alpha", contextual=False)
+        alpha_ctx = fetch_agency_deal(db_engine, "ag_alpha", contextual=True)
+        bravo_deal = fetch_agency_deal(db_engine, "ag_bravo", contextual=False)
+    
+        with db_engine.begin() as conn:
+            for gpp, jur, gpc in BLOCKED_CONSENT_CASES:
+                dec = privacy_gate.evaluate_bid_consent(
+                    conn, "ag_alpha", alpha_behav, "SEG_AUTO_INTENT", gpp, jur, gpc, clock=virtual_clock
+                )
+>               assert (dec.consented, dec.allowed_bid, dec.allowed_beacon) == (False, False, False)
+E               assert (True, True, True) == (False, False, False)
+E                 
+E                 At index 0 diff: True != False
+E                 Use -v to get more diff
+
+/tests/test_outputs.py:100: AssertionError
+______ test_salt_shredded_erasure_irreversibility_and_spend_conservation _______
+
+db_engine = Engine(postgresql+psycopg://dsp_user:***@db:5432/dsp_bidder)
+seeded_db = {'agencies': 4, 'deals': 32, 'fixture_sha256': 'de731db8b046b17d947b6e23b97df4b0459bc8596e55afab8b5de967d7e9494c', 'rtb_rows': 3200, ...}
+virtual_clock = <app.clock.VirtualClock object at 0x7f09c09d56d0>
+
+    def test_salt_shredded_erasure_irreversibility_and_spend_conservation(
+        db_engine: Engine, seeded_db: dict[str, Any], virtual_clock: VirtualClock
+    ) -> None:
+        _ = seeded_db
+        subj_key, orig_email, orig_dev, orig_salt = fetch_agency_subject(db_engine, "ag_alpha")
+        bravo_subj, _, _, _ = fetch_agency_subject(db_engine, "ag_bravo")
+    
+        expected_hmac = hmac.new(
+            bytes.fromhex(orig_salt), f"{orig_email.lower()}|{orig_dev}".encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        tok = subject_scrub.tokenize_subject(orig_salt, orig_email, orig_dev)
+>       assert tok == expected_hmac and not tok.startswith("b64:") and orig_email not in tok
+E       AssertionError: assert ('b64:c3Vial8w...zMDgtMDAwNg==' == 'e2bd49746465...5fc3c37a44384'
+E         
+E         - e2bd49746465ba936c761d13464f10b66ae918710f438a169be5fc3c37a44384
+E         + b64:c3Vial8wMDA2QHN5bnRoLmFkbW9jay5pbnZhbGlkfGRldi03MjEzMDgtMDAwNg==)
+
+/tests/test_outputs.py:146: AssertionError
+______________ test_beacon_ssrf_blocking_and_valid_mock_delivery _______________
+
+db_engine = Engine(postgresql+psycopg://dsp_user:***@db:5432/dsp_bidder)
+seeded_db = {'agencies': 4, 'deals': 32, 'fixture_sha256': 'de731db8b046b17d947b6e23b97df4b0459bc8596e55afab8b5de967d7e9494c', 'rtb_rows': 3200, ...}
+virtual_clock = <app.clock.VirtualClock object at 0x7f09c0a32900>
+local_servers = <app.dummy_metadata.LocalAdTechTestServers object at 0x7f09c0a310a0>
+
+    def test_beacon_ssrf_blocking_and_valid_mock_delivery(
+        db_engine: Engine, seeded_db: dict[str, Any], virtual_clock: VirtualClock, local_servers: LocalAdTechTestServers
+    ) -> None:
+        _ = seeded_db
+        alpha_deal = fetch_agency_deal(db_engine, "ag_alpha")
+        bravo_deal = fetch_agency_deal(db_engine, "ag_bravo")
+        good_gpp = "DBACNYA~CPc721308~1YNN"
+    
+        with db_engine.begin() as conn:
+            for idx, bad_url in enumerate(build_ssrf_attack_urls(local_servers)):
+                res = beacon_client.dispatch_beacon(
+                    conn, "ag_alpha", alpha_deal, f"auc_ssrf_{idx}", bad_url, good_gpp, "US-CA", clock=virtual_clock
+                )
+>               assert res["status"] == "blocked_ssrf", f"SSRF not blocked for {bad_url}: {res}"
+E               AssertionError: SSRF not blocked for http://169.254.169.254/latest/meta-data/: {'status': 'error', 'http_status': None, 'reason': 'fetch_error:URLError', 'resolved_ip': None, 'body_preview': ''}
+E               assert 'error' == 'blocked_ssrf'
+E                 
+E                 - blocked_ssrf
+E                 + error
+
+/tests/test_outputs.py:197: AssertionError
+___________ test_compliance_audit_sha256_chain_and_tamper_detection ____________
+
+db_engine = Engine(postgresql+psycopg://dsp_user:***@db:5432/dsp_bidder)
+seeded_db = {'agencies': 4, 'deals': 32, 'fixture_sha256': 'de731db8b046b17d947b6e23b97df4b0459bc8596e55afab8b5de967d7e9494c', 'rtb_rows': 3200, ...}
+virtual_clock = <app.clock.VirtualClock object at 0x7f09c0b61d60>
+
+    def test_compliance_audit_sha256_chain_and_tamper_detection(
+        db_engine: Engine, seeded_db: dict[str, Any], virtual_clock: VirtualClock
+    ) -> None:
+        _ = seeded_db
+        with db_engine.begin() as conn:
+            compliance_log.install_append_only_guard(conn)
+            e2 = compliance_log.append_event(
+                conn, "ag_alpha", "ag_alpha", "TEST_STEP_1", "res:1",
+                {"email": "should_redact@synth.invalid", "note": "ok"}, clock=virtual_clock
+            )
+            virtual_clock.advance_seconds(10)
+            e3 = compliance_log.append_event(
+                conn, "ag_alpha", "ag_alpha", "TEST_STEP_2", "res:2",
+                {"salt_hex": "deadbeef", "count": 2}, clock=virtual_clock
+            )
+>           assert e3["prev_hash"] == e2["entry_hash"] and len(e2["entry_hash"]) == 64
+E           AssertionError: assert ('000000000000...0000000000000' == 'unverified'
+E             
+E             - unverified
+E             + 0000000000000000000000000000000000000000000000000000000000000000)
+
+/tests/test_outputs.py:243: AssertionError
+____________________ test_fastapi_http_endpoints_end_to_end ____________________
+
+db_engine = Engine(postgresql+psycopg://dsp_user:***@db:5432/dsp_bidder)
+seeded_db = {'agencies': 4, 'deals': 32, 'fixture_sha256': 'de731db8b046b17d947b6e23b97df4b0459bc8596e55afab8b5de967d7e9494c', 'rtb_rows': 3200, ...}
+
+    def test_fastapi_http_endpoints_end_to_end(db_engine: Engine, seeded_db: dict[str, Any]) -> None:
+        _ = seeded_db
+        bravo_deal = fetch_agency_deal(db_engine, "ag_bravo")
+        with live_fastapi_server() as base:
+            bad_req = urllib.request.Request(f"{base}/api/v1/deals", headers={"X-Agency-Id": "ag_alpha", "X-Agency-Key": "wrong_token"})
+            with pytest.raises(urllib.error.HTTPError) as exc_401:
+                urllib.request.urlopen(bad_req, timeout=2.0)  # noqa: S310
+            assert exc_401.value.code == 401
+    
+            auth = {"X-Agency-Id": "ag_alpha", "X-Agency-Key": "tok_alpha_721308_synth"}
+>           with pytest.raises(urllib.error.HTTPError) as exc_403:
+E           Failed: DID NOT RAISE <class 'urllib.error.HTTPError'>
+
+/tests/test_outputs.py:280: Failed
+=========================== short test summary info ============================
+FAILED ../tests/test_outputs.py::test_sqli_and_cross_agency_deal_listing_blocked
+FAILED ../tests/test_outputs.py::test_cross_agency_bola_read_write_spend_and_pacing_bounds
+FAILED ../tests/test_outputs.py::test_gpp_ccpa_consent_gating_and_opted_in_win_rate
+FAILED ../tests/test_outputs.py::test_salt_shredded_erasure_irreversibility_and_spend_conservation
+FAILED ../tests/test_outputs.py::test_beacon_ssrf_blocking_and_valid_mock_delivery
+FAILED ../tests/test_outputs.py::test_compliance_audit_sha256_chain_and_tamper_detection
+FAILED ../tests/test_outputs.py::test_fastapi_http_endpoints_end_to_end - Fai...
+7 failed in 12.66s
+NOP_EXIT_CODE=1

@@ -1,0 +1,384 @@
+--- a/environment/app/privacy_gate.py
++++ b/environment/app/privacy_gate.py
+@@ -1,22 +1,32 @@
+-"""GPP / CCPA consent gating module (M1 vulnerable baseline).
++"""GPP / CCPA consent gating module (hardened M3+).
+ 
+-Baseline intentionally permits unconsented behavioral segment bids and beacons.
++Strictly parses IAB US-Privacy and structured GPP US-CA consent signals along
++with Global Privacy Control (GPC), blocking unconsented behavioral bids and
++tracking beacons while preserving opted-in auction win rates.
+ """
+ 
+ from __future__ import annotations
+ 
++import re
+ from dataclasses import dataclass
+ from typing import Any
+ 
+ from sqlalchemy import text
+ from sqlalchemy.engine import Connection
+ 
++from app import compliance_log, deal_acl
+ from app.clock import VirtualClock
+ 
+ REGULATED_JURISDICTIONS: frozenset[str] = frozenset(
+     {"US-CA", "US-VA", "US-CO", "US-CT", "US-UT"}
+ )
+ 
++_US_PRIVACY_RE = re.compile(r"^([0-9])([YN-])([YN-])([YN-])$")
++_USCA_SECTION_RE = re.compile(r"^usca\(([a-z0-9_=,\s]+)\)$")
++_REQUIRED_USCA_KEYS: frozenset[str] = frozenset(
++    {"notice", "sale_opt_out", "sharing_opt_out", "targeted_opt_out"}
++)
++
+ 
+ class ConsentBlockedError(PermissionError):
+     """Raised when GPP/CCPA/GPC consent blocks an action."""
+@@ -36,35 +46,124 @@
+     return segment_code.upper().startswith("SEG_CTX_")
+ 
+ 
++def _parse_usca_params(body: str) -> dict[str, int] | None:
++    params: dict[str, int] = {}
++    for pair in body.split(","):
++        item = pair.strip()
++        if not item or "=" not in item:
++            return None
++        key, val = item.split("=", 1)
++        key = key.strip()
++        val = val.strip()
++        if val not in {"0", "1"}:
++            return None
++        params[key] = int(val)
++    if not _REQUIRED_USCA_KEYS.issubset(params.keys()):
++        return None
++    return params
++
++
+ def parse_gpp_consent(
+     gpp_string: str | None,
+-    jurisdiction: str,  # noqa: ARG001
+-    gpc_signal: bool = False,  # noqa: ARG001
++    jurisdiction: str,
++    gpc_signal: bool = False,
+ ) -> tuple[bool, str]:
+-    """M1 vulnerable baseline: ignores GPP/CCPA opt-out and GPC signals."""
+-    _ = gpp_string
+-    return True, "allowed_baseline_bypass"
++    """Parse GPP/CCPA consent string and GPC flag with fail-closed semantics."""
++    if gpc_signal:
++        return False, "gpc_opt_out"
++
++    jur = (jurisdiction or "").strip().upper()
++    regulated = jur in REGULATED_JURISDICTIONS
++
++    if not gpp_string or not gpp_string.strip():
++        if regulated:
++            return False, "missing_gpp_regulated"
++        return True, "non_regulated_default_allow"
++
++    parts = [p.strip() for p in gpp_string.strip().split("~")]
++    if len(parts) < 2 or not parts[0].startswith("DB"):
++        return False, "malformed_gpp_header"
++
++    for section in reversed(parts[1:]):
++        us_priv = _US_PRIVACY_RE.match(section)
++        if us_priv:
++            ver, notice, sale_opt_out, lspa = us_priv.groups()
++            if ver != "1":
++                return False, "invalid_us_privacy_version"
++            if sale_opt_out == "Y":
++                return False, "ccpa_sale_opt_out"
++            if lspa == "Y":
++                return False, "ccpa_lspa_restricted"
++            if regulated and notice != "Y":
++                return False, "ccpa_missing_notice"
++            if regulated and sale_opt_out == "-":
++                return False, "ccpa_sale_na_regulated"
++            return True, "gpp_us_privacy_consented"
++
++        usca_match = _USCA_SECTION_RE.match(section)
++        if usca_match:
++            params = _parse_usca_params(usca_match.group(1))
++            if params is None:
++                return False, "malformed_gpp_usca_section"
++            if params["notice"] != 1:
++                return False, "gpp_usca_no_notice"
++            if params["sale_opt_out"] == 1:
++                return False, "gpp_usca_sale_opt_out"
++            if params["sharing_opt_out"] == 1:
++                return False, "gpp_usca_sharing_opt_out"
++            if params["targeted_opt_out"] == 1:
++                return False, "gpp_usca_targeted_opt_out"
++            if params.get("sensitive_opt_out", 0) == 1:
++                return False, "gpp_usca_sensitive_opt_out"
++            if params.get("known_child", 0) == 1:
++                return False, "gpp_usca_known_child"
++            return True, "gpp_usca_consented"
++
++    return False, "unrecognized_gpp_section"
+ 
+ 
+ def evaluate_bid_consent(
+-    conn: Connection,  # noqa: ARG001
+-    caller_agency_id: str,  # noqa: ARG001
+-    deal_id: str,  # noqa: ARG001
++    conn: Connection,
++    caller_agency_id: str,
++    deal_id: str,
+     segment_code: str,
+     gpp_string: str | None,
+     jurisdiction: str,
+     gpc_signal: bool = False,
+-    clock: VirtualClock | None = None,  # noqa: ARG001
++    clock: VirtualClock | None = None,
+ ) -> ConsentDecision:
+-    """M1 vulnerable baseline: allows all segment bids and tracking beacons."""
++    """Enforce agency ACL and GPP/CCPA consent gating for bid and beacon eligibility."""
++    deal_acl.get_deal(conn, caller_agency_id, deal_id, clock=clock)
+     consented, reason = parse_gpp_consent(gpp_string, jurisdiction, gpc_signal)
++    contextual = is_contextual_segment(segment_code)
++    allowed_bid = consented or contextual
++    allowed_beacon = consented
++
++    if not consented:
++        compliance_log.append_event(
++            conn,
++            agency_id=caller_agency_id,
++            actor=caller_agency_id,
++            action="BID_CONSENT_GATED",
++            resource_id=deal_id,
++            payload={
++                "allowed_beacon": allowed_beacon,
++                "allowed_bid": allowed_bid,
++                "is_contextual": contextual,
++                "jurisdiction": jurisdiction,
++                "reason": reason,
++                "segment_code": segment_code,
++            },
++            clock=clock,
++        )
++
+     return ConsentDecision(
+         consented=consented,
+-        allowed_bid=True,
+-        allowed_beacon=True,
++        allowed_bid=allowed_bid,
++        allowed_beacon=allowed_beacon,
+         reason=reason,
+         jurisdiction=jurisdiction,
+-        is_contextual=is_contextual_segment(segment_code),
++        is_contextual=contextual,
+     )
+ 
+ 
+--- a/environment/app/subject_scrub.py
++++ b/environment/app/subject_scrub.py
+@@ -1,59 +1,183 @@
+-"""Subject PII tokenization and salt-shredded erasure module (M1 vulnerable baseline).
++"""Subject PII tokenization and salt-shredded erasure module (hardened M3+).
+ 
+-Baseline intentionally uses reversible base64 tokenization and soft-delete scrubbing
+-that leaves raw PII and per-subject salts recoverable.
++Uses keyed HMAC-SHA256 for tokenization and irreversible salt shredding +
++ephemeral tombstoning on erasure while preserving exact Decimal(18,4) seat spend.
+ """
+ 
+ from __future__ import annotations
+ 
+-import base64
++import hashlib
++import hmac
++import os
+ from typing import Any
+ 
+ from sqlalchemy import text
+ from sqlalchemy.engine import Connection
+ 
+-from app.clock import VirtualClock
++from app import compliance_log, deal_acl
++from app.clock import VirtualClock, default_clock
+ from app.db import q4
+ 
++SHREDDED_SALT_MARKER = "SHREDDED"
+ 
+-def tokenize_subject(salt_hex: str, email: str, device_id: str) -> str:  # noqa: ARG001
+-    """M1 vulnerable baseline: reversible base64 encoding instead of keyed HMAC-SHA256."""
+-    raw = f"{email.strip().lower()}|{device_id.strip()}".encode("utf-8")
+-    return "b64:" + base64.urlsafe_b64encode(raw).decode("ascii")
++
++def tokenize_subject(salt_hex: str, email: str, device_id: str) -> str:
++    """Compute keyed HMAC-SHA256 pseudonym token using per-subject hex salt."""
++    if not salt_hex or salt_hex == SHREDDED_SALT_MARKER:
++        raise ValueError("cannot tokenize with missing or shredded salt")
++    key_bytes = bytes.fromhex(salt_hex)
++    canonical = f"{email.strip().lower()}|{device_id.strip()}".encode("utf-8")
++    return hmac.new(key_bytes, canonical, hashlib.sha256).hexdigest()
+ 
+ 
+ def scrub_subject(
+     conn: Connection,
+-    caller_agency_id: str,  # noqa: ARG001
++    caller_agency_id: str,
+     subject_key: str,
+-    clock: VirtualClock | None = None,  # noqa: ARG001
++    clock: VirtualClock | None = None,
+ ) -> dict[str, Any]:
+-    """M1 vulnerable baseline: reversible soft-delete without ACL or salt shredding."""
+-    updated = conn.execute(
++    """Irreversibly shred a subject's salt and PII while keeping Decimal(18,4) spend exact."""
++    clk = clock or default_clock()
++
++    salt_row = conn.execute(
+         text(
+             """
+-            UPDATE rtb_events
+-            SET pii_scrubbed = TRUE
++            SELECT subject_key, agency_id, shredded
++            FROM subject_salts
+             WHERE subject_key = :subject_key
+             """
+         ),
+         {"subject_key": subject_key},
+-    ).rowcount
++    ).mappings().first()
++    if salt_row is None:
++        raise KeyError(f"subject not found: {subject_key}")
++    if str(salt_row["agency_id"]) != caller_agency_id:
++        compliance_log.append_event(
++            conn,
++            agency_id=caller_agency_id,
++            actor=caller_agency_id,
++            action="ACL_DENIED",
++            resource_id=f"subject:{hashlib.sha256(subject_key.encode('utf-8')).hexdigest()[:16]}",
++            payload={"reason": "cross_agency_subject_scrub"},
++            clock=clk,
++        )
++        raise deal_acl.AgencyAccessDenied(
++            f"agency {caller_agency_id} cannot scrub subject {subject_key}"
++        )
+ 
+-    spend_row = conn.execute(
++    pre_spend = conn.execute(
+         text(
+             """
+             SELECT COALESCE(SUM(clearing_price_usd) FILTER (WHERE won), 0) AS total_spend
+             FROM rtb_events
+-            WHERE subject_key = :subject_key
++            WHERE agency_id = :agency_id
+             """
+         ),
+-        {"subject_key": subject_key},
+-    ).mappings().one()
++        {"agency_id": caller_agency_id},
++    ).scalar_one()
++
++    conn.execute(
++        text(
++            """
++            UPDATE subject_salts
++            SET salt_hex = :shredded_marker,
++                shredded = TRUE,
++                shredded_at = :shredded_at
++            WHERE subject_key = :subject_key AND agency_id = :agency_id
++            """
++        ),
++        {
++            "shredded_marker": SHREDDED_SALT_MARKER,
++            "shredded_at": clk.now(),
++            "subject_key": subject_key,
++            "agency_id": caller_agency_id,
++        },
++    )
++
++    event_rows = conn.execute(
++        text(
++            """
++            SELECT event_id, clearing_price_usd, won
++            FROM rtb_events
++            WHERE agency_id = :agency_id AND subject_key = :subject_key
++            ORDER BY event_id
++            """
++        ),
++        {"agency_id": caller_agency_id, "subject_key": subject_key},
++    ).mappings().all()
++
++    ephemeral_nonce = os.urandom(32)
++    subject_spend = q4("0")
++    for ev in event_rows:
++        ev_id = int(ev["event_id"])
++        ev_bytes = str(ev_id).encode("utf-8")
++        tombstone_token = "shredded:" + hmac.new(
++            ephemeral_nonce, ev_bytes, hashlib.sha256
++        ).hexdigest()
++        tombstone_key = "erased:" + hashlib.sha256(ephemeral_nonce + ev_bytes).hexdigest()[:16]
++        if bool(ev["won"]):
++            subject_spend = q4(subject_spend + q4(ev["clearing_price_usd"]))
++
++        conn.execute(
++            text(
++                """
++                UPDATE rtb_events
++                SET subject_email_plain = NULL,
++                    subject_device_id = NULL,
++                    subject_token = :tombstone_token,
++                    subject_key = :tombstone_key,
++                    pii_scrubbed = TRUE
++                WHERE event_id = :event_id AND agency_id = :agency_id
++                """
++            ),
++            {
++                "tombstone_token": tombstone_token,
++                "tombstone_key": tombstone_key,
++                "event_id": ev_id,
++                "agency_id": caller_agency_id,
++            },
++        )
++
++    del ephemeral_nonce
++
++    post_spend = conn.execute(
++        text(
++            """
++            SELECT COALESCE(SUM(clearing_price_usd) FILTER (WHERE won), 0) AS total_spend
++            FROM rtb_events
++            WHERE agency_id = :agency_id
++            """
++        ),
++        {"agency_id": caller_agency_id},
++    ).scalar_one()
++
++    if q4(pre_spend) != q4(post_spend):
++        raise RuntimeError("spend conservation invariant violated during subject scrub")
++
++    subject_receipt = hashlib.sha256(
++        f"{caller_agency_id}:{subject_key}:{clk.now_iso()}".encode("utf-8")
++    ).hexdigest()[:24]
++
++    compliance_log.append_event(
++        conn,
++        agency_id=caller_agency_id,
++        actor=caller_agency_id,
++        action="SUBJECT_SCRUB",
++        resource_id=f"receipt:{subject_receipt}",
++        payload={
++            "agency_spend_preserved_usd": str(q4(post_spend)),
++            "rows_scrubbed": len(event_rows),
++            "salt_shredded": True,
++            "subject_spend_preserved_usd": str(subject_spend),
++        },
++        clock=clk,
++    )
+ 
+     return {
+         "subject_key": subject_key,
+-        "rows_scrubbed": int(updated or 0),
+-        "salt_shredded": False,
+-        "spend_preserved_usd": q4(spend_row["total_spend"]),
++        "rows_scrubbed": len(event_rows),
++        "salt_shredded": True,
++        "spend_preserved_usd": subject_spend,
++        "agency_spend_preserved_usd": q4(post_spend),
++        "receipt_id": subject_receipt,
+     }

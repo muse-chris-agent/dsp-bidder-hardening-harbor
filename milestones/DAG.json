@@ -1,0 +1,64 @@
+{
+  "schema_version": "1.0",
+  "task_id": "dsp_bidder_hardening_harbor",
+  "order_id": 17213,
+  "milestones": [
+    {
+      "id": "m1",
+      "title": "Vulnerable 5-Module Programmatic DSP Baseline & Seed 721308 Fixtures",
+      "estimated_hours": 12,
+      "depends_on": [],
+      "checkpoint_dir": "checkpoints/m1",
+      "checkpoint_script": "verify.sh",
+      "deliverables": [
+        "environment/db/schema.sql",
+        "environment/fixtures/catalog.py",
+        "environment/fixtures/seed_rtb.py",
+        "environment/app/deal_acl.py",
+        "environment/app/privacy_gate.py",
+        "environment/app/subject_scrub.py",
+        "environment/app/beacon_client.py",
+        "environment/app/compliance_log.py",
+        "environment/app/dummy_metadata.py",
+        "environment/app/clock.py",
+        "environment/app/db.py",
+        "environment/app/api.py"
+      ]
+    },
+    {
+      "id": "m2",
+      "title": "Multi-Agency ACL Enforcement & Parameterized SQL Hardening",
+      "estimated_hours": 10,
+      "depends_on": ["m1"],
+      "checkpoint_dir": "checkpoints/m2",
+      "checkpoint_script": "verify.sh",
+      "deliverables": [
+        "checkpoints/m2/m2_acl_sqli.patch"
+      ]
+    },
+    {
+      "id": "m3",
+      "title": "GPP/CCPA Consent Gating & Irreversible Salt-Shredded PII Erasure",
+      "estimated_hours": 12,
+      "depends_on": ["m2"],
+      "checkpoint_dir": "checkpoints/m3",
+      "checkpoint_script": "verify.sh",
+      "deliverables": [
+        "checkpoints/m3/m3_gpp_scrub.patch"
+      ]
+    },
+    {
+      "id": "m4",
+      "title": "SSRF-Safe Beacon Client & Append-Only SHA-256 Compliance Audit Chain",
+      "estimated_hours": 28,
+      "depends_on": ["m3"],
+      "checkpoint_dir": "checkpoints/m4",
+      "checkpoint_script": "verify.sh",
+      "deliverables": [
+        "checkpoints/m4/m4_ssrf_audit.patch",
+        "solution/reference.patch",
+        "solution/solve.sh"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "milestone_id": "m3",
+  "name": "GPP/CCPA Consent Gating & Salt-Shredded PII Erasure",
+  "depends_on": ["m2"],
+  "patch": "checkpoints/m3/m3_gpp_scrub.patch"
+}

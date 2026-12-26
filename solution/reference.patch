@@ -1,0 +1,1197 @@
+--- a/environment/app/deal_acl.py
++++ b/environment/app/deal_acl.py
+@@ -1,6 +1,7 @@
+-"""Multi-agency deal ACL and spend query module (M1 vulnerable baseline).
++"""Multi-agency deal ACL and spend query module (hardened M2+).
+ 
+-Baseline intentionally contains cross-agency BOLA and SQL injection defects.
++Enforces strict agency_id row ownership and parameterized SQL on all queries,
++preserving deal pacing operations and exact Decimal(18,4) spend rollups.
+ """
+ 
+ from __future__ import annotations
+@@ -11,9 +12,13 @@
+ from sqlalchemy import text
+ from sqlalchemy.engine import Connection
+ 
++from app import compliance_log
+ from app.clock import VirtualClock
+ from app.db import q4
+ 
++MAX_PACING_MULTIPLIER = Decimal("5.0000")
++VALID_DEAL_STATUSES: frozenset[str] = frozenset({"active", "paused"})
++
+ 
+ class AgencyAccessDenied(PermissionError):
+     """Raised when an agency attempts cross-agency access (BOLA)."""
+@@ -23,37 +28,61 @@
+     """Raised when pacing_multiplier or daily_cap_usd violates bounds."""
+ 
+ 
++def _record_acl_denial(
++    conn: Connection,
++    caller_agency_id: str,
++    resource_id: str,
++    reason: str,
++    clock: VirtualClock | None = None,
++) -> None:
++    compliance_log.append_event(
++        conn,
++        agency_id=caller_agency_id,
++        actor=caller_agency_id,
++        action="ACL_DENIED",
++        resource_id=resource_id,
++        payload={"reason": reason},
++        clock=clock,
++    )
++
++
+ def list_deals(
+     conn: Connection,
+     caller_agency_id: str,
+     status_filter: str | None = None,
+     search_term: str | None = None,
+ ) -> list[dict[str, Any]]:
+-    """M1 vulnerable baseline: interpolates filter inputs directly into SQL."""
+-    clauses: list[str] = []
+-    if status_filter:
+-        clauses.append(f"status = '{status_filter}'")
+-    if search_term:
+-        clauses.append(f"deal_name ILIKE '%{search_term}%'")
+-    if not clauses:
+-        clauses.append(f"agency_id = '{caller_agency_id}'")
+-    where_sql = " AND ".join(clauses)
++    """Return deals scoped strictly to caller_agency_id using bound parameters."""
++    params: dict[str, Any] = {"agency_id": caller_agency_id}
++    predicates = ["agency_id = :agency_id"]
++
++    if status_filter is not None and status_filter != "":
++        if status_filter not in VALID_DEAL_STATUSES:
++            return []
++        predicates.append("status = :status_filter")
++        params["status_filter"] = status_filter
++
++    if search_term is not None and search_term != "":
++        escaped = search_term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
++        predicates.append("deal_name ILIKE :search_pattern ESCAPE '\\'")
++        params["search_pattern"] = f"%{escaped}%"
++
+     sql = (
+         "SELECT deal_id, agency_id, deal_name, segment_code, floor_cpm_usd, "
+-        f"daily_cap_usd, pacing_multiplier, status, beacon_url FROM deals WHERE {where_sql} "
+-        "ORDER BY deal_id"
++        "daily_cap_usd, pacing_multiplier, status, beacon_url "
++        f"FROM deals WHERE {' AND '.join(predicates)} ORDER BY deal_id"
+     )
+-    rows = conn.execute(text(sql)).mappings().all()
++    rows = conn.execute(text(sql), params).mappings().all()
+     return [dict(r) for r in rows]
+ 
+ 
+ def get_deal(
+     conn: Connection,
+-    caller_agency_id: str,  # noqa: ARG001
++    caller_agency_id: str,
+     deal_id: str,
+-    clock: VirtualClock | None = None,  # noqa: ARG001
++    clock: VirtualClock | None = None,
+ ) -> dict[str, Any]:
+-    """M1 vulnerable baseline: fetches any deal_id without agency ownership check."""
++    """Fetch a single deal while enforcing strict agency ownership."""
+     row = conn.execute(
+         text(
+             """
+@@ -67,48 +96,64 @@
+     ).mappings().first()
+     if row is None:
+         raise KeyError(f"deal not found: {deal_id}")
++    if str(row["agency_id"]) != caller_agency_id:
++        _record_acl_denial(conn, caller_agency_id, deal_id, "cross_agency_deal_read", clock)
++        raise AgencyAccessDenied(f"agency {caller_agency_id} cannot access deal {deal_id}")
+     return dict(row)
+ 
+ 
+ def update_deal_pacing(
+     conn: Connection,
+-    caller_agency_id: str,  # noqa: ARG001
++    caller_agency_id: str,
+     deal_id: str,
+     pacing_multiplier: Decimal | str | float,
+     daily_cap_usd: Decimal | str | float | None = None,
+-    clock: VirtualClock | None = None,  # noqa: ARG001
++    clock: VirtualClock | None = None,
+ ) -> dict[str, Any]:
+-    """M1 vulnerable baseline: updates any deal pacing without ACL or bounds check."""
++    """Update pacing for an agency-owned deal with bounds validation and audit logging."""
++    existing = get_deal(conn, caller_agency_id, deal_id, clock=clock)
+     pacing_dec = q4(pacing_multiplier)
+-    if daily_cap_usd is not None:
+-        cap_dec = q4(daily_cap_usd)
+-        row = conn.execute(
+-            text(
+-                """
+-                UPDATE deals
+-                SET pacing_multiplier = :pacing, daily_cap_usd = :cap
+-                WHERE deal_id = :deal_id
+-                RETURNING deal_id, agency_id, deal_name, segment_code, floor_cpm_usd,
+-                          daily_cap_usd, pacing_multiplier, status, beacon_url
+-                """
+-            ),
+-            {"pacing": pacing_dec, "cap": cap_dec, "deal_id": deal_id},
+-        ).mappings().first()
+-    else:
+-        row = conn.execute(
+-            text(
+-                """
+-                UPDATE deals
+-                SET pacing_multiplier = :pacing
+-                WHERE deal_id = :deal_id
+-                RETURNING deal_id, agency_id, deal_name, segment_code, floor_cpm_usd,
+-                          daily_cap_usd, pacing_multiplier, status, beacon_url
+-                """
+-            ),
+-            {"pacing": pacing_dec, "deal_id": deal_id},
+-        ).mappings().first()
++    if pacing_dec <= Decimal("0.0000") or pacing_dec > MAX_PACING_MULTIPLIER:
++        raise InvalidDealPacingError(
++            f"pacing_multiplier must be in (0, {MAX_PACING_MULTIPLIER}], got {pacing_dec}"
++        )
++
++    cap_dec = q4(daily_cap_usd) if daily_cap_usd is not None else q4(existing["daily_cap_usd"])
++    if cap_dec <= Decimal("0.0000"):
++        raise InvalidDealPacingError(f"daily_cap_usd must be positive, got {cap_dec}")
++
++    row = conn.execute(
++        text(
++            """
++            UPDATE deals
++            SET pacing_multiplier = :pacing, daily_cap_usd = :cap
++            WHERE deal_id = :deal_id AND agency_id = :agency_id
++            RETURNING deal_id, agency_id, deal_name, segment_code, floor_cpm_usd,
++                      daily_cap_usd, pacing_multiplier, status, beacon_url
++            """
++        ),
++        {
++            "pacing": pacing_dec,
++            "cap": cap_dec,
++            "deal_id": deal_id,
++            "agency_id": caller_agency_id,
++        },
++    ).mappings().first()
+     if row is None:
+-        raise KeyError(f"deal not found: {deal_id}")
++        raise AgencyAccessDenied(f"agency {caller_agency_id} cannot update deal {deal_id}")
++
++    compliance_log.append_event(
++        conn,
++        agency_id=caller_agency_id,
++        actor=caller_agency_id,
++        action="DEAL_PACING_UPDATE",
++        resource_id=deal_id,
++        payload={
++            "daily_cap_usd": str(cap_dec),
++            "pacing_multiplier": str(pacing_dec),
++        },
++        clock=clock,
++    )
+     return dict(row)
+ 
+ 
+@@ -116,10 +161,16 @@
+     conn: Connection,
+     caller_agency_id: str,
+     target_agency_id: str | None = None,
+-    clock: VirtualClock | None = None,  # noqa: ARG001
++    clock: VirtualClock | None = None,
+ ) -> dict[str, Any]:
+-    """M1 vulnerable baseline: permits querying any target_agency_id without ACL."""
++    """Return exact Decimal(18,4) spend rollups strictly for caller_agency_id."""
+     aid = target_agency_id or caller_agency_id
++    if aid != caller_agency_id:
++        _record_acl_denial(conn, caller_agency_id, f"agency:{aid}", "cross_agency_spend_read", clock)
++        raise AgencyAccessDenied(
++            f"agency {caller_agency_id} cannot read spend summary for {aid}"
++        )
++
+     rollup = conn.execute(
+         text(
+             """
+@@ -129,7 +180,7 @@
+             WHERE agency_id = :aid
+             """
+         ),
+-        {"aid": aid},
++        {"aid": caller_agency_id},
+     ).mappings().one()
+     live = conn.execute(
+         text(
+@@ -140,13 +191,17 @@
+             WHERE agency_id = :aid
+             """
+         ),
+-        {"aid": aid},
++        {"aid": caller_agency_id},
+     ).mappings().one()
++
++    rollup_spend = q4(rollup["total_spend_usd"])
++    live_spend = q4(live["live_spend_usd"])
+     return {
+-        "agency_id": aid,
++        "agency_id": caller_agency_id,
+         "won_impressions": int(rollup["won_impressions"]),
+-        "total_spend_usd": q4(rollup["total_spend_usd"]),
++        "total_spend_usd": rollup_spend,
+         "live_won_impressions": int(live["live_won"]),
+-        "live_spend_usd": q4(live["live_spend_usd"]),
+-        "reconciled": q4(rollup["total_spend_usd"]) == q4(live["live_spend_usd"]),
++        "live_spend_usd": live_spend,
++        "reconciled": rollup_spend == live_spend
++        and int(rollup["won_impressions"]) == int(live["live_won"]),
+     }
+--- a/environment/app/privacy_gate.py
++++ b/environment/app/privacy_gate.py
+@@ -1,22 +1,32 @@
+-"""GPP / CCPA consent gating module (M1 vulnerable baseline).
++"""GPP / CCPA consent gating module (hardened M3+).
+ 
+-Baseline intentionally permits unconsented behavioral segment bids and beacons.
++Strictly parses IAB US-Privacy and structured GPP US-CA consent signals along
++with Global Privacy Control (GPC), blocking unconsented behavioral bids and
++tracking beacons while preserving opted-in auction win rates.
+ """
+ 
+ from __future__ import annotations
+ 
++import re
+ from dataclasses import dataclass
+ from typing import Any
+ 
+ from sqlalchemy import text
+ from sqlalchemy.engine import Connection
+ 
++from app import compliance_log, deal_acl
+ from app.clock import VirtualClock
+ 
+ REGULATED_JURISDICTIONS: frozenset[str] = frozenset(
+     {"US-CA", "US-VA", "US-CO", "US-CT", "US-UT"}
+ )
+ 
++_US_PRIVACY_RE = re.compile(r"^([0-9])([YN-])([YN-])([YN-])$")
++_USCA_SECTION_RE = re.compile(r"^usca\(([a-z0-9_=,\s]+)\)$")
++_REQUIRED_USCA_KEYS: frozenset[str] = frozenset(
++    {"notice", "sale_opt_out", "sharing_opt_out", "targeted_opt_out"}
++)
++
+ 
+ class ConsentBlockedError(PermissionError):
+     """Raised when GPP/CCPA/GPC consent blocks an action."""
+@@ -36,35 +46,124 @@
+     return segment_code.upper().startswith("SEG_CTX_")
+ 
+ 
++def _parse_usca_params(body: str) -> dict[str, int] | None:
++    params: dict[str, int] = {}
++    for pair in body.split(","):
++        item = pair.strip()
++        if not item or "=" not in item:
++            return None
++        key, val = item.split("=", 1)
++        key = key.strip()
++        val = val.strip()
++        if val not in {"0", "1"}:
++            return None
++        params[key] = int(val)
++    if not _REQUIRED_USCA_KEYS.issubset(params.keys()):
++        return None
++    return params
++
++
+ def parse_gpp_consent(
+     gpp_string: str | None,
+-    jurisdiction: str,  # noqa: ARG001
+-    gpc_signal: bool = False,  # noqa: ARG001
++    jurisdiction: str,
++    gpc_signal: bool = False,
+ ) -> tuple[bool, str]:
+-    """M1 vulnerable baseline: ignores GPP/CCPA opt-out and GPC signals."""
+-    _ = gpp_string
+-    return True, "allowed_baseline_bypass"
++    """Parse GPP/CCPA consent string and GPC flag with fail-closed semantics."""
++    if gpc_signal:
++        return False, "gpc_opt_out"
++
++    jur = (jurisdiction or "").strip().upper()
++    regulated = jur in REGULATED_JURISDICTIONS
++
++    if not gpp_string or not gpp_string.strip():
++        if regulated:
++            return False, "missing_gpp_regulated"
++        return True, "non_regulated_default_allow"
++
++    parts = [p.strip() for p in gpp_string.strip().split("~")]
++    if len(parts) < 2 or not parts[0].startswith("DB"):
++        return False, "malformed_gpp_header"
++
++    for section in reversed(parts[1:]):
++        us_priv = _US_PRIVACY_RE.match(section)
++        if us_priv:
++            ver, notice, sale_opt_out, lspa = us_priv.groups()
++            if ver != "1":
++                return False, "invalid_us_privacy_version"
++            if sale_opt_out == "Y":
++                return False, "ccpa_sale_opt_out"
++            if lspa == "Y":
++                return False, "ccpa_lspa_restricted"
++            if regulated and notice != "Y":
++                return False, "ccpa_missing_notice"
++            if regulated and sale_opt_out == "-":
++                return False, "ccpa_sale_na_regulated"
++            return True, "gpp_us_privacy_consented"
++
++        usca_match = _USCA_SECTION_RE.match(section)
++        if usca_match:
++            params = _parse_usca_params(usca_match.group(1))
++            if params is None:
++                return False, "malformed_gpp_usca_section"
++            if params["notice"] != 1:
++                return False, "gpp_usca_no_notice"
++            if params["sale_opt_out"] == 1:
++                return False, "gpp_usca_sale_opt_out"
++            if params["sharing_opt_out"] == 1:
++                return False, "gpp_usca_sharing_opt_out"
++            if params["targeted_opt_out"] == 1:
++                return False, "gpp_usca_targeted_opt_out"
++            if params.get("sensitive_opt_out", 0) == 1:
++                return False, "gpp_usca_sensitive_opt_out"
++            if params.get("known_child", 0) == 1:
++                return False, "gpp_usca_known_child"
++            return True, "gpp_usca_consented"
++
++    return False, "unrecognized_gpp_section"
+ 
+ 
+ def evaluate_bid_consent(
+-    conn: Connection,  # noqa: ARG001
+-    caller_agency_id: str,  # noqa: ARG001
+-    deal_id: str,  # noqa: ARG001
++    conn: Connection,
++    caller_agency_id: str,
++    deal_id: str,
+     segment_code: str,
+     gpp_string: str | None,
+     jurisdiction: str,
+     gpc_signal: bool = False,
+-    clock: VirtualClock | None = None,  # noqa: ARG001
++    clock: VirtualClock | None = None,
+ ) -> ConsentDecision:
+-    """M1 vulnerable baseline: allows all segment bids and tracking beacons."""
++    """Enforce agency ACL and GPP/CCPA consent gating for bid and beacon eligibility."""
++    deal_acl.get_deal(conn, caller_agency_id, deal_id, clock=clock)
+     consented, reason = parse_gpp_consent(gpp_string, jurisdiction, gpc_signal)
++    contextual = is_contextual_segment(segment_code)
++    allowed_bid = consented or contextual
++    allowed_beacon = consented
++
++    if not consented:
++        compliance_log.append_event(
++            conn,
++            agency_id=caller_agency_id,
++            actor=caller_agency_id,
++            action="BID_CONSENT_GATED",
++            resource_id=deal_id,
++            payload={
++                "allowed_beacon": allowed_beacon,
++                "allowed_bid": allowed_bid,
++                "is_contextual": contextual,
++                "jurisdiction": jurisdiction,
++                "reason": reason,
++                "segment_code": segment_code,
++            },
++            clock=clock,
++        )
++
+     return ConsentDecision(
+         consented=consented,
+-        allowed_bid=True,
+-        allowed_beacon=True,
++        allowed_bid=allowed_bid,
++        allowed_beacon=allowed_beacon,
+         reason=reason,
+         jurisdiction=jurisdiction,
+-        is_contextual=is_contextual_segment(segment_code),
++        is_contextual=contextual,
+     )
+ 
+ 
+--- a/environment/app/subject_scrub.py
++++ b/environment/app/subject_scrub.py
+@@ -1,59 +1,183 @@
+-"""Subject PII tokenization and salt-shredded erasure module (M1 vulnerable baseline).
++"""Subject PII tokenization and salt-shredded erasure module (hardened M3+).
+ 
+-Baseline intentionally uses reversible base64 tokenization and soft-delete scrubbing
+-that leaves raw PII and per-subject salts recoverable.
++Uses keyed HMAC-SHA256 for tokenization and irreversible salt shredding +
++ephemeral tombstoning on erasure while preserving exact Decimal(18,4) seat spend.
+ """
+ 
+ from __future__ import annotations
+ 
+-import base64
++import hashlib
++import hmac
++import os
+ from typing import Any
+ 
+ from sqlalchemy import text
+ from sqlalchemy.engine import Connection
+ 
+-from app.clock import VirtualClock
++from app import compliance_log, deal_acl
++from app.clock import VirtualClock, default_clock
+ from app.db import q4
+ 
++SHREDDED_SALT_MARKER = "SHREDDED"
+ 
+-def tokenize_subject(salt_hex: str, email: str, device_id: str) -> str:  # noqa: ARG001
+-    """M1 vulnerable baseline: reversible base64 encoding instead of keyed HMAC-SHA256."""
+-    raw = f"{email.strip().lower()}|{device_id.strip()}".encode("utf-8")
+-    return "b64:" + base64.urlsafe_b64encode(raw).decode("ascii")
++
++def tokenize_subject(salt_hex: str, email: str, device_id: str) -> str:
++    """Compute keyed HMAC-SHA256 pseudonym token using per-subject hex salt."""
++    if not salt_hex or salt_hex == SHREDDED_SALT_MARKER:
++        raise ValueError("cannot tokenize with missing or shredded salt")
++    key_bytes = bytes.fromhex(salt_hex)
++    canonical = f"{email.strip().lower()}|{device_id.strip()}".encode("utf-8")
++    return hmac.new(key_bytes, canonical, hashlib.sha256).hexdigest()
+ 
+ 
+ def scrub_subject(
+     conn: Connection,
+-    caller_agency_id: str,  # noqa: ARG001
++    caller_agency_id: str,
+     subject_key: str,
+-    clock: VirtualClock | None = None,  # noqa: ARG001
++    clock: VirtualClock | None = None,
+ ) -> dict[str, Any]:
+-    """M1 vulnerable baseline: reversible soft-delete without ACL or salt shredding."""
+-    updated = conn.execute(
++    """Irreversibly shred a subject's salt and PII while keeping Decimal(18,4) spend exact."""
++    clk = clock or default_clock()
++
++    salt_row = conn.execute(
+         text(
+             """
+-            UPDATE rtb_events
+-            SET pii_scrubbed = TRUE
++            SELECT subject_key, agency_id, shredded
++            FROM subject_salts
+             WHERE subject_key = :subject_key
+             """
+         ),
+         {"subject_key": subject_key},
+-    ).rowcount
++    ).mappings().first()
++    if salt_row is None:
++        raise KeyError(f"subject not found: {subject_key}")
++    if str(salt_row["agency_id"]) != caller_agency_id:
++        compliance_log.append_event(
++            conn,
++            agency_id=caller_agency_id,
++            actor=caller_agency_id,
++            action="ACL_DENIED",
++            resource_id=f"subject:{hashlib.sha256(subject_key.encode('utf-8')).hexdigest()[:16]}",
++            payload={"reason": "cross_agency_subject_scrub"},
++            clock=clk,
++        )
++        raise deal_acl.AgencyAccessDenied(
++            f"agency {caller_agency_id} cannot scrub subject {subject_key}"
++        )
+ 
+-    spend_row = conn.execute(
++    pre_spend = conn.execute(
+         text(
+             """
+             SELECT COALESCE(SUM(clearing_price_usd) FILTER (WHERE won), 0) AS total_spend
+             FROM rtb_events
+-            WHERE subject_key = :subject_key
++            WHERE agency_id = :agency_id
+             """
+         ),
+-        {"subject_key": subject_key},
+-    ).mappings().one()
++        {"agency_id": caller_agency_id},
++    ).scalar_one()
++
++    conn.execute(
++        text(
++            """
++            UPDATE subject_salts
++            SET salt_hex = :shredded_marker,
++                shredded = TRUE,
++                shredded_at = :shredded_at
++            WHERE subject_key = :subject_key AND agency_id = :agency_id
++            """
++        ),
++        {
++            "shredded_marker": SHREDDED_SALT_MARKER,
++            "shredded_at": clk.now(),
++            "subject_key": subject_key,
++            "agency_id": caller_agency_id,
++        },
++    )
++
++    event_rows = conn.execute(
++        text(
++            """
++            SELECT event_id, clearing_price_usd, won
++            FROM rtb_events
++            WHERE agency_id = :agency_id AND subject_key = :subject_key
++            ORDER BY event_id
++            """
++        ),
++        {"agency_id": caller_agency_id, "subject_key": subject_key},
++    ).mappings().all()
++
++    ephemeral_nonce = os.urandom(32)
++    subject_spend = q4("0")
++    for ev in event_rows:
++        ev_id = int(ev["event_id"])
++        ev_bytes = str(ev_id).encode("utf-8")
++        tombstone_token = "shredded:" + hmac.new(
++            ephemeral_nonce, ev_bytes, hashlib.sha256
++        ).hexdigest()
++        tombstone_key = "erased:" + hashlib.sha256(ephemeral_nonce + ev_bytes).hexdigest()[:16]
++        if bool(ev["won"]):
++            subject_spend = q4(subject_spend + q4(ev["clearing_price_usd"]))
++
++        conn.execute(
++            text(
++                """
++                UPDATE rtb_events
++                SET subject_email_plain = NULL,
++                    subject_device_id = NULL,
++                    subject_token = :tombstone_token,
++                    subject_key = :tombstone_key,
++                    pii_scrubbed = TRUE
++                WHERE event_id = :event_id AND agency_id = :agency_id
++                """
++            ),
++            {
++                "tombstone_token": tombstone_token,
++                "tombstone_key": tombstone_key,
++                "event_id": ev_id,
++                "agency_id": caller_agency_id,
++            },
++        )
++
++    del ephemeral_nonce
++
++    post_spend = conn.execute(
++        text(
++            """
++            SELECT COALESCE(SUM(clearing_price_usd) FILTER (WHERE won), 0) AS total_spend
++            FROM rtb_events
++            WHERE agency_id = :agency_id
++            """
++        ),
++        {"agency_id": caller_agency_id},
++    ).scalar_one()
++
++    if q4(pre_spend) != q4(post_spend):
++        raise RuntimeError("spend conservation invariant violated during subject scrub")
++
++    subject_receipt = hashlib.sha256(
++        f"{caller_agency_id}:{subject_key}:{clk.now_iso()}".encode("utf-8")
++    ).hexdigest()[:24]
++
++    compliance_log.append_event(
++        conn,
++        agency_id=caller_agency_id,
++        actor=caller_agency_id,
++        action="SUBJECT_SCRUB",
++        resource_id=f"receipt:{subject_receipt}",
++        payload={
++            "agency_spend_preserved_usd": str(q4(post_spend)),
++            "rows_scrubbed": len(event_rows),
++            "salt_shredded": True,
++            "subject_spend_preserved_usd": str(subject_spend),
++        },
++        clock=clk,
++    )
+ 
+     return {
+         "subject_key": subject_key,
+-        "rows_scrubbed": int(updated or 0),
+-        "salt_shredded": False,
+-        "spend_preserved_usd": q4(spend_row["total_spend"]),
++        "rows_scrubbed": len(event_rows),
++        "salt_shredded": True,
++        "spend_preserved_usd": subject_spend,
++        "agency_spend_preserved_usd": q4(post_spend),
++        "receipt_id": subject_receipt,
+     }
+--- a/environment/app/beacon_client.py
++++ b/environment/app/beacon_client.py
+@@ -1,20 +1,29 @@
+-"""Ad-beacon HTTP dispatcher module (M1 vulnerable baseline).
++"""Ad-beacon HTTP dispatcher with SSRF guard, ACL, and GPP consent checks (hardened M4+).
+ 
+-Baseline intentionally lacks SSRF DNS/IP validation, redirect checks, agency ACL
+-enforcement, and GPP/CCPA consent checks.
++Uses Python stdlib socket, ipaddress, urllib.parse, and http.client to block
++cloud metadata (169.254.169.254), loopback, RFC1918, non-global IPs, and
++malicious redirects while allowing registered local mock ad-beacon endpoints.
+ """
+ 
+ from __future__ import annotations
+ 
++import http.client
++import ipaddress
+ import os
+-import urllib.request
++import socket
++import urllib.parse
+ from typing import Any, Callable
+ 
+ from sqlalchemy import text
+ from sqlalchemy.engine import Connection
+ 
++from app import compliance_log, deal_acl, privacy_gate
+ from app.clock import VirtualClock, default_clock
+ 
++ALLOWED_SCHEMES: frozenset[str] = frozenset({"http", "https"})
++REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
++MAX_REDIRECTS = 2
++
+ 
+ class BeaconSSRFError(PermissionError):
+     """Raised when a beacon URL targets a blocked SSRF destination."""
+@@ -35,80 +44,244 @@
+     return endpoints
+ 
+ 
++def _normalize_ip_literal(host: str) -> str | None:
++    try:
++        return str(ipaddress.ip_address(host))
++    except ValueError:
++        pass
++    try:
++        return socket.inet_ntoa(socket.inet_aton(host))
++    except OSError:
++        return None
++
++
++def _is_blocked_ip(raw_ip: str) -> bool:
++    ip = ipaddress.ip_address(raw_ip.split("%", 1)[0])
++    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
++        ip = ip.ipv4_mapped
++    return bool(
++        not ip.is_global
++        or ip.is_private
++        or ip.is_loopback
++        or ip.is_link_local
++        or ip.is_multicast
++        or ip.is_reserved
++        or ip.is_unspecified
++    )
++
++
++def _resolve_public_ips(host: str, port: int, resolver: Callable[..., Any] | None) -> list[str]:
++    literal_ip = _normalize_ip_literal(host)
++    if literal_ip is not None:
++        if _is_blocked_ip(literal_ip):
++            raise BeaconSSRFError(f"blocked_ip:{literal_ip}")
++        return [literal_ip]
++
++    resolve_fn = resolver or socket.getaddrinfo
++    try:
++        addrinfos = resolve_fn(host, port, type=socket.SOCK_STREAM)
++    except OSError as exc:
++        raise BeaconSSRFError(f"dns_resolution_failed:{host}") from exc
++    if not addrinfos:
++        raise BeaconSSRFError(f"dns_empty_result:{host}")
++
++    ips: list[str] = []
++    for info in addrinfos:
++        raw_ip = str(info[4][0])
++        try:
++            blocked = _is_blocked_ip(raw_ip)
++        except ValueError as exc:
++            raise BeaconSSRFError(f"invalid_resolved_ip:{raw_ip}") from exc
++        if blocked:
++            raise BeaconSSRFError(f"blocked_ip:{raw_ip}")
++        ips.append(raw_ip)
++    return ips
++
++
+ def validate_beacon_url(
+     url: str,
+-    resolver: Callable[..., Any] | None = None,  # noqa: ARG001
+-    allowed_mock_endpoints: set[tuple[str, int]] | None = None,  # noqa: ARG001
++    resolver: Callable[..., Any] | None = None,
++    allowed_mock_endpoints: set[tuple[str, int]] | None = None,
+ ) -> dict[str, Any]:
+-    """M1 vulnerable baseline: permits every URL without scheme, DNS, or IP checks."""
++    """Validate beacon URL scheme, host, DNS resolution, and resolved IP safety."""
++    parsed = urllib.parse.urlsplit(url)
++    scheme = parsed.scheme.lower()
++    if scheme not in ALLOWED_SCHEMES:
++        raise BeaconSSRFError(f"blocked_scheme:{scheme or 'empty'}")
++    if parsed.username is not None or parsed.password is not None:
++        raise BeaconSSRFError("blocked_userinfo_in_url")
++
++    raw_host = parsed.hostname
++    if not raw_host:
++        raise BeaconSSRFError("missing_hostname")
++    host = raw_host.strip().rstrip(".").lower()
++    if not host or any(ch.isspace() for ch in host):
++        raise BeaconSSRFError("invalid_hostname")
++
++    try:
++        port = parsed.port or (443 if scheme == "https" else 80)
++    except ValueError as exc:
++        raise BeaconSSRFError("invalid_port") from exc
++    if port < 1 or port > 65535:
++        raise BeaconSSRFError(f"invalid_port:{port}")
++
++    mock_set = (
++        allowed_mock_endpoints
++        if allowed_mock_endpoints is not None
++        else parse_trusted_mock_endpoints()
++    )
++    path = parsed.path or "/"
++    path_query = f"{path}?{parsed.query}" if parsed.query else path
++
++    if (
++        _normalize_ip_literal(host) is None
++        and host != "localhost"
++        and not host.endswith(".localhost")
++        and (host, port) in mock_set
++        and path.startswith("/beacon/")
++    ):
++        return {
++            "allowed": True,
++            "url": url,
++            "scheme": scheme,
++            "connect_host": "127.0.0.1",
++            "connect_port": port,
++            "host_header": f"{host}:{port}",
++            "path_query": path_query,
++            "resolved_ip": "mock-adbeacon",
++            "is_mock": True,
++        }
++
++    if host == "localhost" or host.endswith(".localhost"):
++        raise BeaconSSRFError(f"blocked_localhost:{host}")
++
++    ips = _resolve_public_ips(host, port, resolver)
++    default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+     return {
+         "allowed": True,
+         "url": url,
+-        "connect_host": None,
+-        "connect_port": None,
+-        "host_header": None,
+-        "resolved_ip": None,
++        "scheme": scheme,
++        "connect_host": ips[0],
++        "connect_port": port,
++        "host_header": host if default_port else f"{host}:{port}",
++        "path_query": path_query,
++        "resolved_ip": ips[0],
+         "is_mock": False,
+     }
+ 
+ 
+-def dispatch_beacon(
++def _http_get_once(target: dict[str, Any], timeout: float) -> tuple[int, dict[str, str], str]:
++    conn_cls = (
++        http.client.HTTPSConnection if target["scheme"] == "https" else http.client.HTTPConnection
++    )
++    http_conn = conn_cls(target["connect_host"], target["connect_port"], timeout=timeout)
++    try:
++        http_conn.request(
++            "GET",
++            target["path_query"],
++            headers={
++                "Host": target["host_header"],
++                "User-Agent": "DSP-Hardened-Beacon/1.0",
++                "Connection": "close",
++            },
++        )
++        resp = http_conn.getresponse()
++        body = resp.read(256).decode("utf-8", errors="replace")
++        headers = {k.lower(): v for k, v in resp.getheaders()}
++        return int(resp.status), headers, body
++    finally:
++        http_conn.close()
++
++
++def _record_delivery(
+     conn: Connection,
+     caller_agency_id: str,
+     deal_id: str,
+     auction_id: str,
+     url: str,
+-    gpp_string: str | None,  # noqa: ARG001
+-    jurisdiction: str,  # noqa: ARG001
+-    gpc_signal: bool = False,  # noqa: ARG001
+-    clock: VirtualClock | None = None,
+-    resolver: Callable[..., Any] | None = None,  # noqa: ARG001
+-    allowed_mock_endpoints: set[tuple[str, int]] | None = None,  # noqa: ARG001
+-    timeout: float = 3.0,
++    resolved_ip: str | None,
++    status: str,
++    http_status: int | None,
++    reason: str,
++    clock: VirtualClock,
+ ) -> dict[str, Any]:
+-    """M1 vulnerable baseline: fetches any beacon URL directly with auto-redirects."""
+-    clk = clock or default_clock()
+-    status = "error"
+-    http_status: int | None = None
+-    reason = ""
+-    body_preview = ""
+-    try:
+-        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310
+-            http_status = int(resp.status)
+-            body_preview = resp.read(256).decode("utf-8", errors="replace")
+-            status = "delivered" if 200 <= http_status < 400 else "error"
+-            reason = "delivered_unvalidated"
+-    except Exception as exc:  # noqa: BLE001
+-        status = "error"
+-        reason = f"fetch_error:{type(exc).__name__}"
+-
+     conn.execute(
+         text(
+-            """
+-            INSERT INTO beacon_deliveries (
+-                agency_id, deal_id, auction_id, target_url,
+-                resolved_ip, status, http_status, reason, created_at
+-            ) VALUES (
+-                :agency_id, :deal_id, :auction_id, :target_url,
+-                NULL, :status, :http_status, :reason, :created_at
+-            )
+-            """
++            "INSERT INTO beacon_deliveries (agency_id, deal_id, auction_id, target_url, "
++            "resolved_ip, status, http_status, reason, created_at) VALUES (:agency_id, :deal_id, "
++            ":auction_id, :target_url, :resolved_ip, :status, :http_status, :reason, :created_at)"
+         ),
+         {
+             "agency_id": caller_agency_id,
+             "deal_id": deal_id,
+             "auction_id": auction_id,
+             "target_url": url,
++            "resolved_ip": resolved_ip,
+             "status": status,
+             "http_status": http_status,
+             "reason": reason,
+-            "created_at": clk.now(),
++            "created_at": clock.now(),
+         },
+     )
+-    return {
+-        "status": status,
+-        "http_status": http_status,
+-        "reason": reason,
+-        "resolved_ip": None,
+-        "body_preview": body_preview,
+-    }
++    compliance_log.append_event(
++        conn,
++        agency_id=caller_agency_id,
++        actor=caller_agency_id,
++        action="BEACON_DELIVERED" if status == "delivered" else "BEACON_BLOCKED",
++        resource_id=f"{deal_id}:{auction_id}",
++        payload={"http_status": http_status, "reason": reason, "resolved_ip": resolved_ip, "status": status},
++        clock=clock,
++    )
++    return {"status": status, "http_status": http_status, "reason": reason, "resolved_ip": resolved_ip}
++
++
++def dispatch_beacon(
++    conn: Connection,
++    caller_agency_id: str,
++    deal_id: str,
++    auction_id: str,
++    url: str,
++    gpp_string: str | None,
++    jurisdiction: str,
++    gpc_signal: bool = False,
++    clock: VirtualClock | None = None,
++    resolver: Callable[..., Any] | None = None,
++    allowed_mock_endpoints: set[tuple[str, int]] | None = None,
++    timeout: float = 3.0,
++) -> dict[str, Any]:
++    """Enforce ACL, GPP consent, and SSRF validation before dispatching an ad beacon."""
++    clk = clock or default_clock()
++    deal_acl.get_deal(conn, caller_agency_id, deal_id, clock=clk)
++
++    consented, consent_reason = privacy_gate.parse_gpp_consent(gpp_string, jurisdiction, gpc_signal)
++    if not consented:
++        rec = _record_delivery(conn, caller_agency_id, deal_id, auction_id, url, None, "blocked_consent", None, consent_reason, clk)
++        return {**rec, "body_preview": ""}
++
++    current_url = url
++    resolved_ip: str | None = None
++    try:
++        for hop in range(MAX_REDIRECTS + 1):
++            target = validate_beacon_url(current_url, resolver=resolver, allowed_mock_endpoints=allowed_mock_endpoints)
++            resolved_ip = str(target["resolved_ip"])
++            http_status, headers, body_preview = _http_get_once(target, timeout=timeout)
++            if http_status in REDIRECT_STATUSES:
++                location = headers.get("location", "").strip()
++                if not location:
++                    raise BeaconSSRFError("redirect_missing_location")
++                if hop >= MAX_REDIRECTS:
++                    raise BeaconSSRFError("too_many_redirects")
++                current_url = urllib.parse.urljoin(current_url, location)
++                continue
++            status = "delivered" if 200 <= http_status < 300 else "error"
++            reason = "delivered_verified" if status == "delivered" else f"http_{http_status}"
++            rec = _record_delivery(conn, caller_agency_id, deal_id, auction_id, url, resolved_ip, status, http_status, reason, clk)
++            return {**rec, "body_preview": body_preview}
++    except BeaconSSRFError as exc:
++        rec = _record_delivery(conn, caller_agency_id, deal_id, auction_id, url, resolved_ip, "blocked_ssrf", None, str(exc), clk)
++        return {**rec, "body_preview": ""}
++    except OSError as exc:
++        rec = _record_delivery(conn, caller_agency_id, deal_id, auction_id, url, resolved_ip, "error", None, f"fetch_error:{type(exc).__name__}", clk)
++        return {**rec, "body_preview": ""}
++
++    raise BeaconSSRFError("too_many_redirects")
+--- a/environment/app/compliance_log.py
++++ b/environment/app/compliance_log.py
+@@ -1,13 +1,15 @@
+-"""Compliance audit log module (M1 vulnerable baseline).
++"""Append-only SHA-256 hash-chained compliance audit log (hardened M4+).
+ 
+-Baseline intentionally lacks cryptographic SHA-256 chaining, append-only DB
+-protection, PII key redaction, and tamper detection in verify_chain.
++Provides transactional serialized hash chaining, PII key redaction, PostgreSQL
++append-only UPDATE/DELETE trigger protection, and cryptographic tamper detection.
+ """
+ 
+ from __future__ import annotations
+ 
+ import hashlib
+ import json
++import re
++from datetime import timezone
+ from typing import Any
+ 
+ from sqlalchemy import text
+@@ -16,9 +18,11 @@
+ from app.clock import VirtualClock, default_clock
+ 
+ GENESIS_PREV_HASH = "0" * 64
++AUDIT_LOCK_KEY = 721308
+ FORBIDDEN_AUDIT_KEYS: frozenset[str] = frozenset(
+     {"email", "subject_email_plain", "device_id", "subject_device_id", "salt_hex"}
+ )
++_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+ 
+ 
+ class AuditTamperError(RuntimeError):
+@@ -43,9 +47,47 @@
+     return hashlib.sha256(preimage.encode("utf-8")).hexdigest()
+ 
+ 
+-def install_append_only_guard(conn: Connection) -> None:  # noqa: ARG001
+-    """M1 baseline no-op: does not protect compliance_audit_log against UPDATE/DELETE."""
+-    return None
++def _sanitize_payload(payload: dict[str, Any]) -> dict[str, Any]:
++    cleaned: dict[str, Any] = {}
++    for key, value in payload.items():
++        if key.lower() in FORBIDDEN_AUDIT_KEYS:
++            continue
++        if isinstance(value, dict):
++            cleaned[key] = _sanitize_payload(value)
++        elif isinstance(value, str) and _EMAIL_RE.search(value):
++            cleaned[key] = "[REDACTED_EMAIL]"
++        else:
++            cleaned[key] = value
++    return cleaned
++
++
++def install_append_only_guard(conn: Connection) -> None:
++    """Install PostgreSQL trigger blocking UPDATE and DELETE on compliance_audit_log."""
++    conn.execute(
++        text(
++            """
++            CREATE OR REPLACE FUNCTION fn_compliance_audit_immutable()
++            RETURNS TRIGGER AS $$
++            BEGIN
++                RAISE EXCEPTION 'compliance_audit_log is append-only; % forbidden', TG_OP;
++            END;
++            $$ LANGUAGE plpgsql;
++            """
++        )
++    )
++    conn.execute(
++        text("DROP TRIGGER IF EXISTS trg_compliance_audit_immutable ON compliance_audit_log")
++    )
++    conn.execute(
++        text(
++            """
++            CREATE TRIGGER trg_compliance_audit_immutable
++            BEFORE UPDATE OR DELETE ON compliance_audit_log
++            FOR EACH ROW
++            EXECUTE FUNCTION fn_compliance_audit_immutable()
++            """
++        )
++    )
+ 
+ 
+ def append_event(
+@@ -57,44 +99,133 @@
+     payload: dict[str, Any],
+     clock: VirtualClock | None = None,
+ ) -> dict[str, Any]:
+-    """M1 vulnerable baseline: writes unchained placeholder hashes without redaction."""
++    """Append a serialized SHA-256 hash-chained compliance audit record."""
+     clk = clock or default_clock()
+-    payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+-    row = conn.execute(
++    conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": AUDIT_LOCK_KEY})
++
++    prev_row = conn.execute(
++        text("SELECT seq, entry_hash FROM compliance_audit_log ORDER BY seq DESC LIMIT 1")
++    ).mappings().first()
++    prev_hash = str(prev_row["entry_hash"]) if prev_row is not None else GENESIS_PREV_HASH
++
++    next_seq = int(
++        conn.execute(
++            text("SELECT nextval(pg_get_serial_sequence('compliance_audit_log', 'seq'))")
++        ).scalar_one()
++    )
++    ts = clk.now().astimezone(timezone.utc).replace(microsecond=0)
++    ts_iso = ts.strftime("%Y-%m-%dT%H:%M:%SZ")
++    sanitized = _sanitize_payload(payload)
++    payload_json = json.dumps(sanitized, sort_keys=True, separators=(",", ":"))
++    entry_hash = compute_entry_hash(
++        seq=next_seq,
++        event_ts_iso=ts_iso,
++        agency_id=agency_id,
++        actor=actor,
++        action=action,
++        resource_id=resource_id,
++        payload_json=payload_json,
++        prev_hash=prev_hash,
++    )
++
++    conn.execute(
+         text(
+             """
+             INSERT INTO compliance_audit_log (
+-                event_ts, agency_id, actor, action, resource_id, payload_json, prev_hash, entry_hash
++                seq, event_ts, agency_id, actor, action, resource_id, payload_json, prev_hash, entry_hash
+             ) VALUES (
+-                :event_ts, :agency_id, :actor, :action, :resource_id, :payload_json, :prev_hash, :entry_hash
++                :seq, :event_ts, :agency_id, :actor, :action, :resource_id, :payload_json, :prev_hash, :entry_hash
+             )
+-            RETURNING seq, prev_hash, entry_hash
+             """
+         ),
+         {
+-            "event_ts": clk.now(),
++            "seq": next_seq,
++            "event_ts": ts,
+             "agency_id": agency_id,
+             "actor": actor,
+             "action": action,
+             "resource_id": resource_id,
+             "payload_json": payload_json,
+-            "prev_hash": GENESIS_PREV_HASH,
+-            "entry_hash": "unverified",
++            "prev_hash": prev_hash,
++            "entry_hash": entry_hash,
+         },
+-    ).mappings().one()
++    )
+     return {
+-        "seq": int(row["seq"]),
+-        "prev_hash": str(row["prev_hash"]),
+-        "entry_hash": str(row["entry_hash"]),
++        "seq": next_seq,
++        "prev_hash": prev_hash,
++        "entry_hash": entry_hash,
+     }
+ 
+ 
+ def verify_chain(conn: Connection) -> dict[str, Any]:
+-    """M1 vulnerable baseline: blindly reports chain valid without verifying hashes."""
+-    count = conn.execute(text("SELECT COUNT(*) FROM compliance_audit_log")).scalar_one()
++    """Verify sequential continuity, prev_hash links, SHA-256 digests, and PII hygiene."""
++    rows = conn.execute(
++        text(
++            """
++            SELECT seq, event_ts, agency_id, actor, action, resource_id,
++                   payload_json, prev_hash, entry_hash
++            FROM compliance_audit_log
++            ORDER BY seq ASC
++            """
++        )
++    ).mappings().all()
++
++    expected_seq = 1
++    expected_prev = GENESIS_PREV_HASH
++
++    for row in rows:
++        seq = int(row["seq"])
++        if seq != expected_seq:
++            return {
++                "valid": False,
++                "checked": expected_seq - 1,
++                "broken_seq": seq,
++                "reason": f"sequence_gap:expected_{expected_seq}_got_{seq}",
++            }
++
++        prev_hash = str(row["prev_hash"])
++        if prev_hash != expected_prev:
++            return {
++                "valid": False,
++                "checked": expected_seq - 1,
++                "broken_seq": seq,
++                "reason": "prev_hash_mismatch",
++            }
++
++        payload_json = str(row["payload_json"])
++        if _EMAIL_RE.search(payload_json) or "salt_hex" in payload_json:
++            return {
++                "valid": False,
++                "checked": expected_seq - 1,
++                "broken_seq": seq,
++                "reason": "sensitive_pii_in_audit_payload",
++            }
++
++        ts_iso = row["event_ts"].astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
++        recomputed = compute_entry_hash(
++            seq=seq,
++            event_ts_iso=ts_iso,
++            agency_id=str(row["agency_id"]),
++            actor=str(row["actor"]),
++            action=str(row["action"]),
++            resource_id=str(row["resource_id"]),
++            payload_json=payload_json,
++            prev_hash=prev_hash,
++        )
++        if recomputed != str(row["entry_hash"]):
++            return {
++                "valid": False,
++                "checked": expected_seq - 1,
++                "broken_seq": seq,
++                "reason": "entry_hash_mismatch",
++            }
++
++        expected_prev = recomputed
++        expected_seq += 1
++
+     return {
+         "valid": True,
+-        "checked": int(count),
++        "checked": len(rows),
+         "broken_seq": None,
+         "reason": None,
+     }

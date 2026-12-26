@@ -1,0 +1,98 @@
+{
+  "acyclic": true,
+  "checkpoints": {
+    "m1": {
+      "checkpoint_dir": "/opt/clawhunt-build/orders/17213/dsp_bidder_hardening_harbor/checkpoints/m1",
+      "exists": true,
+      "script": "/opt/clawhunt-build/orders/17213/dsp_bidder_hardening_harbor/checkpoints/m1/verify.sh"
+    },
+    "m2": {
+      "checkpoint_dir": "/opt/clawhunt-build/orders/17213/dsp_bidder_hardening_harbor/checkpoints/m2",
+      "exists": true,
+      "script": "/opt/clawhunt-build/orders/17213/dsp_bidder_hardening_harbor/checkpoints/m2/verify.sh"
+    },
+    "m3": {
+      "checkpoint_dir": "/opt/clawhunt-build/orders/17213/dsp_bidder_hardening_harbor/checkpoints/m3",
+      "exists": true,
+      "script": "/opt/clawhunt-build/orders/17213/dsp_bidder_hardening_harbor/checkpoints/m3/verify.sh"
+    },
+    "m4": {
+      "checkpoint_dir": "/opt/clawhunt-build/orders/17213/dsp_bidder_hardening_harbor/checkpoints/m4",
+      "exists": true,
+      "script": "/opt/clawhunt-build/orders/17213/dsp_bidder_hardening_harbor/checkpoints/m4/verify.sh"
+    }
+  },
+  "cycle_nodes": [],
+  "dag_path": "/opt/clawhunt-build/orders/17213/dsp_bidder_hardening_harbor/milestones/DAG.json",
+  "errors": [],
+  "milestone_count": 4,
+  "replay_executed": true,
+  "replay_results": {
+    "m1": {
+      "duration_ms": 21065.78,
+      "exit_code": 0,
+      "passed": true,
+      "script": "/opt/clawhunt-build/orders/17213/dsp_bidder_hardening_harbor/checkpoints/m1/verify.sh",
+      "stderr_tail": " Container ch17213-db-1 Running \n Container ch17213-db-1 Running \n Container ch17213-db-1 Waiting \n Container ch17213-db-1 Healthy \n Container ch17213-app-run-fd5770e41542 Creating \n Container ch17213-app-run-fd5770e41542 Created \n",
+      "stdout_tail": "{\n  \"fixture_sha256\": \"de731db8b046b17d947b6e23b97df4b0459bc8596e55afab8b5de967d7e9494c\",\n  \"runs\": [\n    {\n      \"agencies\": 4,\n      \"deals\": 32,\n      \"fixture_sha256\": \"de731db8b046b17d947b6e23b97df4b0459bc8596e55afab8b5de967d7e9494c\",\n      \"rtb_rows\": 3200,\n      \"run\": 1,\n      \"seed\": 721308,\n      \"subjects\": 400\n    },\n    {\n      \"agencies\": 4,\n      \"deals\": 32,\n      \"fixture_sha256\": \"de731db8b046b17d947b6e23b97df4b0459bc8596e55afab8b5de967d7e9494c\",\n      \"rtb_rows\": 3200,\n      \"run\": 2,\n      \"seed\": 721308,\n      \"subjects\": 400\n    }\n  ],\n  \"seed\": 721308,\n  \"status\": \"PASS\"\n}\nPASS: M1 checkpoint verified (deterministic seed=721308; baseline fails grading with exit=1).\n"
+    },
+    "m2": {
+      "duration_ms": 15604.27,
+      "exit_code": 0,
+      "passed": true,
+      "script": "/opt/clawhunt-build/orders/17213/dsp_bidder_hardening_harbor/checkpoints/m2/verify.sh",
+      "stderr_tail": " Container ch17213-db-1 Running \n Container ch17213-db-1 Running \n Container ch17213-db-1 Waiting \n Container ch17213-db-1 Healthy \n Container ch17213-app-run-8b79124a3af7 Creating \n Container ch17213-app-run-8b79124a3af7 Created \n",
+      "stdout_tail": "..                                                                       [100%]\n2 passed in 8.02s\nPASS: M2 checkpoint verified (ACL & parameterized SQL hardening passed).\n"
+    },
+    "m3": {
+      "duration_ms": 14576.77,
+      "exit_code": 0,
+      "passed": true,
+      "script": "/opt/clawhunt-build/orders/17213/dsp_bidder_hardening_harbor/checkpoints/m3/verify.sh",
+      "stderr_tail": " Container ch17213-db-1 Running \n Container ch17213-db-1 Running \n Container ch17213-db-1 Waiting \n Container ch17213-db-1 Healthy \n Container ch17213-app-run-45618103dd4d Creating \n Container ch17213-app-run-45618103dd4d Created \n",
+      "stdout_tail": "....                                                                     [100%]\n4 passed in 9.23s\nPASS: M3 checkpoint verified (GPP/CCPA gating + salt-shredded PII erasure passed).\n"
+    },
+    "m4": {
+      "duration_ms": 19007.71,
+      "exit_code": 0,
+      "passed": true,
+      "script": "/opt/clawhunt-build/orders/17213/dsp_bidder_hardening_harbor/checkpoints/m4/verify.sh",
+      "stderr_tail": " Container ch17213-db-1 Running \n Container ch17213-db-1 Running \n Container ch17213-db-1 Waiting \n Container ch17213-db-1 Healthy \n Container ch17213-app-run-fefeede2b7b1 Creating \n Container ch17213-app-run-fefeede2b7b1 Created \n",
+      "stdout_tail": ".......                                                                  [100%]\n7 passed in 14.28s\nPASS: M4 checkpoint verified (full hardening & compliance suite passed).\n"
+    }
+  },
+  "repo_root": "/opt/clawhunt-build/orders/17213/dsp_bidder_hardening_harbor",
+  "status": "PASS",
+  "topological_order": [
+    "m1",
+    "m2",
+    "m3",
+    "m4"
+  ],
+  "trace": {
+    "errors": [],
+    "path": "/opt/clawhunt-build/orders/17213/dsp_bidder_hardening_harbor/milestones/trace.jsonl",
+    "summary": {
+      "event_count": 8,
+      "milestones_covered": [
+        "m1",
+        "m2",
+        "m3",
+        "m4"
+      ],
+      "milestones_uncovered": [],
+      "per_milestone_events": {
+        "m1": 2,
+        "m2": 2,
+        "m3": 2,
+        "m4": 2
+      },
+      "total_input_tokens": 42140,
+      "total_output_tokens": 20890,
+      "total_wait_ms": 19220.0
+    },
+    "valid": true,
+    "warnings": []
+  },
+  "warnings": []
+}

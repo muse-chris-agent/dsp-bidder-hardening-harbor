@@ -1,0 +1,563 @@
+--- a/environment/app/beacon_client.py
++++ b/environment/app/beacon_client.py
+@@ -1,20 +1,29 @@
+-"""Ad-beacon HTTP dispatcher module (M1 vulnerable baseline).
++"""Ad-beacon HTTP dispatcher with SSRF guard, ACL, and GPP consent checks (hardened M4+).
+ 
+-Baseline intentionally lacks SSRF DNS/IP validation, redirect checks, agency ACL
+-enforcement, and GPP/CCPA consent checks.
++Uses Python stdlib socket, ipaddress, urllib.parse, and http.client to block
++cloud metadata (169.254.169.254), loopback, RFC1918, non-global IPs, and
++malicious redirects while allowing registered local mock ad-beacon endpoints.
+ """
+ 
+ from __future__ import annotations
+ 
++import http.client
++import ipaddress
+ import os
+-import urllib.request
++import socket
++import urllib.parse
+ from typing import Any, Callable
+ 
+ from sqlalchemy import text
+ from sqlalchemy.engine import Connection
+ 
++from app import compliance_log, deal_acl, privacy_gate
+ from app.clock import VirtualClock, default_clock
+ 
++ALLOWED_SCHEMES: frozenset[str] = frozenset({"http", "https"})
++REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
++MAX_REDIRECTS = 2
++
+ 
+ class BeaconSSRFError(PermissionError):
+     """Raised when a beacon URL targets a blocked SSRF destination."""
+@@ -35,80 +44,244 @@
+     return endpoints
+ 
+ 
++def _normalize_ip_literal(host: str) -> str | None:
++    try:
++        return str(ipaddress.ip_address(host))
++    except ValueError:
++        pass
++    try:
++        return socket.inet_ntoa(socket.inet_aton(host))
++    except OSError:
++        return None
++
++
++def _is_blocked_ip(raw_ip: str) -> bool:
++    ip = ipaddress.ip_address(raw_ip.split("%", 1)[0])
++    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
++        ip = ip.ipv4_mapped
++    return bool(
++        not ip.is_global
++        or ip.is_private
++        or ip.is_loopback
++        or ip.is_link_local
++        or ip.is_multicast
++        or ip.is_reserved
++        or ip.is_unspecified
++    )
++
++
++def _resolve_public_ips(host: str, port: int, resolver: Callable[..., Any] | None) -> list[str]:
++    literal_ip = _normalize_ip_literal(host)
++    if literal_ip is not None:
++        if _is_blocked_ip(literal_ip):
++            raise BeaconSSRFError(f"blocked_ip:{literal_ip}")
++        return [literal_ip]
++
++    resolve_fn = resolver or socket.getaddrinfo
++    try:
++        addrinfos = resolve_fn(host, port, type=socket.SOCK_STREAM)
++    except OSError as exc:
++        raise BeaconSSRFError(f"dns_resolution_failed:{host}") from exc
++    if not addrinfos:
++        raise BeaconSSRFError(f"dns_empty_result:{host}")
++
++    ips: list[str] = []
++    for info in addrinfos:
++        raw_ip = str(info[4][0])
++        try:
++            blocked = _is_blocked_ip(raw_ip)
++        except ValueError as exc:
++            raise BeaconSSRFError(f"invalid_resolved_ip:{raw_ip}") from exc
++        if blocked:
++            raise BeaconSSRFError(f"blocked_ip:{raw_ip}")
++        ips.append(raw_ip)
++    return ips
++
++
+ def validate_beacon_url(
+     url: str,
+-    resolver: Callable[..., Any] | None = None,  # noqa: ARG001
+-    allowed_mock_endpoints: set[tuple[str, int]] | None = None,  # noqa: ARG001
++    resolver: Callable[..., Any] | None = None,
++    allowed_mock_endpoints: set[tuple[str, int]] | None = None,
+ ) -> dict[str, Any]:
+-    """M1 vulnerable baseline: permits every URL without scheme, DNS, or IP checks."""
++    """Validate beacon URL scheme, host, DNS resolution, and resolved IP safety."""
++    parsed = urllib.parse.urlsplit(url)
++    scheme = parsed.scheme.lower()
++    if scheme not in ALLOWED_SCHEMES:
++        raise BeaconSSRFError(f"blocked_scheme:{scheme or 'empty'}")
++    if parsed.username is not None or parsed.password is not None:
++        raise BeaconSSRFError("blocked_userinfo_in_url")
++
++    raw_host = parsed.hostname
++    if not raw_host:
++        raise BeaconSSRFError("missing_hostname")
++    host = raw_host.strip().rstrip(".").lower()
++    if not host or any(ch.isspace() for ch in host):
++        raise BeaconSSRFError("invalid_hostname")
++
++    try:
++        port = parsed.port or (443 if scheme == "https" else 80)
++    except ValueError as exc:
++        raise BeaconSSRFError("invalid_port") from exc
++    if port < 1 or port > 65535:
++        raise BeaconSSRFError(f"invalid_port:{port}")
++
++    mock_set = (
++        allowed_mock_endpoints
++        if allowed_mock_endpoints is not None
++        else parse_trusted_mock_endpoints()
++    )
++    path = parsed.path or "/"
++    path_query = f"{path}?{parsed.query}" if parsed.query else path
++
++    if (
++        _normalize_ip_literal(host) is None
++        and host != "localhost"
++        and not host.endswith(".localhost")
++        and (host, port) in mock_set
++        and path.startswith("/beacon/")
++    ):
++        return {
++            "allowed": True,
++            "url": url,
++            "scheme": scheme,
++            "connect_host": "127.0.0.1",
++            "connect_port": port,
++            "host_header": f"{host}:{port}",
++            "path_query": path_query,
++            "resolved_ip": "mock-adbeacon",
++            "is_mock": True,
++        }
++
++    if host == "localhost" or host.endswith(".localhost"):
++        raise BeaconSSRFError(f"blocked_localhost:{host}")
++
++    ips = _resolve_public_ips(host, port, resolver)
++    default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+     return {
+         "allowed": True,
+         "url": url,
+-        "connect_host": None,
+-        "connect_port": None,
+-        "host_header": None,
+-        "resolved_ip": None,
++        "scheme": scheme,
++        "connect_host": ips[0],
++        "connect_port": port,
++        "host_header": host if default_port else f"{host}:{port}",
++        "path_query": path_query,
++        "resolved_ip": ips[0],
+         "is_mock": False,
+     }
+ 
+ 
+-def dispatch_beacon(
++def _http_get_once(target: dict[str, Any], timeout: float) -> tuple[int, dict[str, str], str]:
++    conn_cls = (
++        http.client.HTTPSConnection if target["scheme"] == "https" else http.client.HTTPConnection
++    )
++    http_conn = conn_cls(target["connect_host"], target["connect_port"], timeout=timeout)
++    try:
++        http_conn.request(
++            "GET",
++            target["path_query"],
++            headers={
++                "Host": target["host_header"],
++                "User-Agent": "DSP-Hardened-Beacon/1.0",
++                "Connection": "close",
++            },
++        )
++        resp = http_conn.getresponse()
++        body = resp.read(256).decode("utf-8", errors="replace")
++        headers = {k.lower(): v for k, v in resp.getheaders()}
++        return int(resp.status), headers, body
++    finally:
++        http_conn.close()
++
++
++def _record_delivery(
+     conn: Connection,
+     caller_agency_id: str,
+     deal_id: str,
+     auction_id: str,
+     url: str,
+-    gpp_string: str | None,  # noqa: ARG001
+-    jurisdiction: str,  # noqa: ARG001
+-    gpc_signal: bool = False,  # noqa: ARG001
+-    clock: VirtualClock | None = None,
+-    resolver: Callable[..., Any] | None = None,  # noqa: ARG001
+-    allowed_mock_endpoints: set[tuple[str, int]] | None = None,  # noqa: ARG001
+-    timeout: float = 3.0,
++    resolved_ip: str | None,
++    status: str,
++    http_status: int | None,
++    reason: str,
++    clock: VirtualClock,
+ ) -> dict[str, Any]:
+-    """M1 vulnerable baseline: fetches any beacon URL directly with auto-redirects."""
+-    clk = clock or default_clock()
+-    status = "error"
+-    http_status: int | None = None
+-    reason = ""
+-    body_preview = ""
+-    try:
+-        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310
+-            http_status = int(resp.status)
+-            body_preview = resp.read(256).decode("utf-8", errors="replace")
+-            status = "delivered" if 200 <= http_status < 400 else "error"
+-            reason = "delivered_unvalidated"
+-    except Exception as exc:  # noqa: BLE001
+-        status = "error"
+-        reason = f"fetch_error:{type(exc).__name__}"
+-
+     conn.execute(
+         text(
+-            """
+-            INSERT INTO beacon_deliveries (
+-                agency_id, deal_id, auction_id, target_url,
+-                resolved_ip, status, http_status, reason, created_at
+-            ) VALUES (
+-                :agency_id, :deal_id, :auction_id, :target_url,
+-                NULL, :status, :http_status, :reason, :created_at
+-            )
+-            """
++            "INSERT INTO beacon_deliveries (agency_id, deal_id, auction_id, target_url, "
++            "resolved_ip, status, http_status, reason, created_at) VALUES (:agency_id, :deal_id, "
++            ":auction_id, :target_url, :resolved_ip, :status, :http_status, :reason, :created_at)"
+         ),
+         {
+             "agency_id": caller_agency_id,
+             "deal_id": deal_id,
+             "auction_id": auction_id,
+             "target_url": url,
++            "resolved_ip": resolved_ip,
+             "status": status,
+             "http_status": http_status,
+             "reason": reason,
+-            "created_at": clk.now(),
++            "created_at": clock.now(),
+         },
+     )
+-    return {
+-        "status": status,
+-        "http_status": http_status,
+-        "reason": reason,
+-        "resolved_ip": None,
+-        "body_preview": body_preview,
+-    }
++    compliance_log.append_event(
++        conn,
++        agency_id=caller_agency_id,
++        actor=caller_agency_id,
++        action="BEACON_DELIVERED" if status == "delivered" else "BEACON_BLOCKED",
++        resource_id=f"{deal_id}:{auction_id}",
++        payload={"http_status": http_status, "reason": reason, "resolved_ip": resolved_ip, "status": status},
++        clock=clock,
++    )
++    return {"status": status, "http_status": http_status, "reason": reason, "resolved_ip": resolved_ip}
++
++
++def dispatch_beacon(
++    conn: Connection,
++    caller_agency_id: str,
++    deal_id: str,
++    auction_id: str,
++    url: str,
++    gpp_string: str | None,
++    jurisdiction: str,
++    gpc_signal: bool = False,
++    clock: VirtualClock | None = None,
++    resolver: Callable[..., Any] | None = None,
++    allowed_mock_endpoints: set[tuple[str, int]] | None = None,
++    timeout: float = 3.0,
++) -> dict[str, Any]:
++    """Enforce ACL, GPP consent, and SSRF validation before dispatching an ad beacon."""
++    clk = clock or default_clock()
++    deal_acl.get_deal(conn, caller_agency_id, deal_id, clock=clk)
++
++    consented, consent_reason = privacy_gate.parse_gpp_consent(gpp_string, jurisdiction, gpc_signal)
++    if not consented:
++        rec = _record_delivery(conn, caller_agency_id, deal_id, auction_id, url, None, "blocked_consent", None, consent_reason, clk)
++        return {**rec, "body_preview": ""}
++
++    current_url = url
++    resolved_ip: str | None = None
++    try:
++        for hop in range(MAX_REDIRECTS + 1):
++            target = validate_beacon_url(current_url, resolver=resolver, allowed_mock_endpoints=allowed_mock_endpoints)
++            resolved_ip = str(target["resolved_ip"])
++            http_status, headers, body_preview = _http_get_once(target, timeout=timeout)
++            if http_status in REDIRECT_STATUSES:
++                location = headers.get("location", "").strip()
++                if not location:
++                    raise BeaconSSRFError("redirect_missing_location")
++                if hop >= MAX_REDIRECTS:
++                    raise BeaconSSRFError("too_many_redirects")
++                current_url = urllib.parse.urljoin(current_url, location)
++                continue
++            status = "delivered" if 200 <= http_status < 300 else "error"
++            reason = "delivered_verified" if status == "delivered" else f"http_{http_status}"
++            rec = _record_delivery(conn, caller_agency_id, deal_id, auction_id, url, resolved_ip, status, http_status, reason, clk)
++            return {**rec, "body_preview": body_preview}
++    except BeaconSSRFError as exc:
++        rec = _record_delivery(conn, caller_agency_id, deal_id, auction_id, url, resolved_ip, "blocked_ssrf", None, str(exc), clk)
++        return {**rec, "body_preview": ""}
++    except OSError as exc:
++        rec = _record_delivery(conn, caller_agency_id, deal_id, auction_id, url, resolved_ip, "error", None, f"fetch_error:{type(exc).__name__}", clk)
++        return {**rec, "body_preview": ""}
++
++    raise BeaconSSRFError("too_many_redirects")
+--- a/environment/app/compliance_log.py
++++ b/environment/app/compliance_log.py
+@@ -1,13 +1,15 @@
+-"""Compliance audit log module (M1 vulnerable baseline).
++"""Append-only SHA-256 hash-chained compliance audit log (hardened M4+).
+ 
+-Baseline intentionally lacks cryptographic SHA-256 chaining, append-only DB
+-protection, PII key redaction, and tamper detection in verify_chain.
++Provides transactional serialized hash chaining, PII key redaction, PostgreSQL
++append-only UPDATE/DELETE trigger protection, and cryptographic tamper detection.
+ """
+ 
+ from __future__ import annotations
+ 
+ import hashlib
+ import json
++import re
++from datetime import timezone
+ from typing import Any
+ 
+ from sqlalchemy import text
+@@ -16,9 +18,11 @@
+ from app.clock import VirtualClock, default_clock
+ 
+ GENESIS_PREV_HASH = "0" * 64
++AUDIT_LOCK_KEY = 721308
+ FORBIDDEN_AUDIT_KEYS: frozenset[str] = frozenset(
+     {"email", "subject_email_plain", "device_id", "subject_device_id", "salt_hex"}
+ )
++_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+ 
+ 
+ class AuditTamperError(RuntimeError):
+@@ -43,9 +47,47 @@
+     return hashlib.sha256(preimage.encode("utf-8")).hexdigest()
+ 
+ 
+-def install_append_only_guard(conn: Connection) -> None:  # noqa: ARG001
+-    """M1 baseline no-op: does not protect compliance_audit_log against UPDATE/DELETE."""
+-    return None
++def _sanitize_payload(payload: dict[str, Any]) -> dict[str, Any]:
++    cleaned: dict[str, Any] = {}
++    for key, value in payload.items():
++        if key.lower() in FORBIDDEN_AUDIT_KEYS:
++            continue
++        if isinstance(value, dict):
++            cleaned[key] = _sanitize_payload(value)
++        elif isinstance(value, str) and _EMAIL_RE.search(value):
++            cleaned[key] = "[REDACTED_EMAIL]"
++        else:
++            cleaned[key] = value
++    return cleaned
++
++
++def install_append_only_guard(conn: Connection) -> None:
++    """Install PostgreSQL trigger blocking UPDATE and DELETE on compliance_audit_log."""
++    conn.execute(
++        text(
++            """
++            CREATE OR REPLACE FUNCTION fn_compliance_audit_immutable()
++            RETURNS TRIGGER AS $$
++            BEGIN
++                RAISE EXCEPTION 'compliance_audit_log is append-only; % forbidden', TG_OP;
++            END;
++            $$ LANGUAGE plpgsql;
++            """
++        )
++    )
++    conn.execute(
++        text("DROP TRIGGER IF EXISTS trg_compliance_audit_immutable ON compliance_audit_log")
++    )
++    conn.execute(
++        text(
++            """
++            CREATE TRIGGER trg_compliance_audit_immutable
++            BEFORE UPDATE OR DELETE ON compliance_audit_log
++            FOR EACH ROW
++            EXECUTE FUNCTION fn_compliance_audit_immutable()
++            """
++        )
++    )
+ 
+ 
+ def append_event(
+@@ -57,44 +99,133 @@
+     payload: dict[str, Any],
+     clock: VirtualClock | None = None,
+ ) -> dict[str, Any]:
+-    """M1 vulnerable baseline: writes unchained placeholder hashes without redaction."""
++    """Append a serialized SHA-256 hash-chained compliance audit record."""
+     clk = clock or default_clock()
+-    payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+-    row = conn.execute(
++    conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": AUDIT_LOCK_KEY})
++
++    prev_row = conn.execute(
++        text("SELECT seq, entry_hash FROM compliance_audit_log ORDER BY seq DESC LIMIT 1")
++    ).mappings().first()
++    prev_hash = str(prev_row["entry_hash"]) if prev_row is not None else GENESIS_PREV_HASH
++
++    next_seq = int(
++        conn.execute(
++            text("SELECT nextval(pg_get_serial_sequence('compliance_audit_log', 'seq'))")
++        ).scalar_one()
++    )
++    ts = clk.now().astimezone(timezone.utc).replace(microsecond=0)
++    ts_iso = ts.strftime("%Y-%m-%dT%H:%M:%SZ")
++    sanitized = _sanitize_payload(payload)
++    payload_json = json.dumps(sanitized, sort_keys=True, separators=(",", ":"))
++    entry_hash = compute_entry_hash(
++        seq=next_seq,
++        event_ts_iso=ts_iso,
++        agency_id=agency_id,
++        actor=actor,
++        action=action,
++        resource_id=resource_id,
++        payload_json=payload_json,
++        prev_hash=prev_hash,
++    )
++
++    conn.execute(
+         text(
+             """
+             INSERT INTO compliance_audit_log (
+-                event_ts, agency_id, actor, action, resource_id, payload_json, prev_hash, entry_hash
++                seq, event_ts, agency_id, actor, action, resource_id, payload_json, prev_hash, entry_hash
+             ) VALUES (
+-                :event_ts, :agency_id, :actor, :action, :resource_id, :payload_json, :prev_hash, :entry_hash
++                :seq, :event_ts, :agency_id, :actor, :action, :resource_id, :payload_json, :prev_hash, :entry_hash
+             )
+-            RETURNING seq, prev_hash, entry_hash
+             """
+         ),
+         {
+-            "event_ts": clk.now(),
++            "seq": next_seq,
++            "event_ts": ts,
+             "agency_id": agency_id,
+             "actor": actor,
+             "action": action,
+             "resource_id": resource_id,
+             "payload_json": payload_json,
+-            "prev_hash": GENESIS_PREV_HASH,
+-            "entry_hash": "unverified",
++            "prev_hash": prev_hash,
++            "entry_hash": entry_hash,
+         },
+-    ).mappings().one()
++    )
+     return {
+-        "seq": int(row["seq"]),
+-        "prev_hash": str(row["prev_hash"]),
+-        "entry_hash": str(row["entry_hash"]),
++        "seq": next_seq,
++        "prev_hash": prev_hash,
++        "entry_hash": entry_hash,
+     }
+ 
+ 
+ def verify_chain(conn: Connection) -> dict[str, Any]:
+-    """M1 vulnerable baseline: blindly reports chain valid without verifying hashes."""
+-    count = conn.execute(text("SELECT COUNT(*) FROM compliance_audit_log")).scalar_one()
++    """Verify sequential continuity, prev_hash links, SHA-256 digests, and PII hygiene."""
++    rows = conn.execute(
++        text(
++            """
++            SELECT seq, event_ts, agency_id, actor, action, resource_id,
++                   payload_json, prev_hash, entry_hash
++            FROM compliance_audit_log
++            ORDER BY seq ASC
++            """
++        )
++    ).mappings().all()
++
++    expected_seq = 1
++    expected_prev = GENESIS_PREV_HASH
++
++    for row in rows:
++        seq = int(row["seq"])
++        if seq != expected_seq:
++            return {
++                "valid": False,
++                "checked": expected_seq - 1,
++                "broken_seq": seq,
++                "reason": f"sequence_gap:expected_{expected_seq}_got_{seq}",
++            }
++
++        prev_hash = str(row["prev_hash"])
++        if prev_hash != expected_prev:
++            return {
++                "valid": False,
++                "checked": expected_seq - 1,
++                "broken_seq": seq,
++                "reason": "prev_hash_mismatch",
++            }
++
++        payload_json = str(row["payload_json"])
++        if _EMAIL_RE.search(payload_json) or "salt_hex" in payload_json:
++            return {
++                "valid": False,
++                "checked": expected_seq - 1,
++                "broken_seq": seq,
++                "reason": "sensitive_pii_in_audit_payload",
++            }
++
++        ts_iso = row["event_ts"].astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
++        recomputed = compute_entry_hash(
++            seq=seq,
++            event_ts_iso=ts_iso,
++            agency_id=str(row["agency_id"]),
++            actor=str(row["actor"]),
++            action=str(row["action"]),
++            resource_id=str(row["resource_id"]),
++            payload_json=payload_json,
++            prev_hash=prev_hash,
++        )
++        if recomputed != str(row["entry_hash"]):
++            return {
++                "valid": False,
++                "checked": expected_seq - 1,
++                "broken_seq": seq,
++                "reason": "entry_hash_mismatch",
++            }
++
++        expected_prev = recomputed
++        expected_seq += 1
++
+     return {
+         "valid": True,
+-        "checked": int(count),
++        "checked": len(rows),
+         "broken_seq": None,
+         "reason": None,
+     }

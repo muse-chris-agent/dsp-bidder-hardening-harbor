@@ -1,0 +1,250 @@
+--- a/environment/app/deal_acl.py
++++ b/environment/app/deal_acl.py
+@@ -1,6 +1,7 @@
+-"""Multi-agency deal ACL and spend query module (M1 vulnerable baseline).
++"""Multi-agency deal ACL and spend query module (hardened M2+).
+ 
+-Baseline intentionally contains cross-agency BOLA and SQL injection defects.
++Enforces strict agency_id row ownership and parameterized SQL on all queries,
++preserving deal pacing operations and exact Decimal(18,4) spend rollups.
+ """
+ 
+ from __future__ import annotations
+@@ -11,9 +12,13 @@
+ from sqlalchemy import text
+ from sqlalchemy.engine import Connection
+ 
++from app import compliance_log
+ from app.clock import VirtualClock
+ from app.db import q4
+ 
++MAX_PACING_MULTIPLIER = Decimal("5.0000")
++VALID_DEAL_STATUSES: frozenset[str] = frozenset({"active", "paused"})
++
+ 
+ class AgencyAccessDenied(PermissionError):
+     """Raised when an agency attempts cross-agency access (BOLA)."""
+@@ -23,37 +28,61 @@
+     """Raised when pacing_multiplier or daily_cap_usd violates bounds."""
+ 
+ 
++def _record_acl_denial(
++    conn: Connection,
++    caller_agency_id: str,
++    resource_id: str,
++    reason: str,
++    clock: VirtualClock | None = None,
++) -> None:
++    compliance_log.append_event(
++        conn,
++        agency_id=caller_agency_id,
++        actor=caller_agency_id,
++        action="ACL_DENIED",
++        resource_id=resource_id,
++        payload={"reason": reason},
++        clock=clock,
++    )
++
++
+ def list_deals(
+     conn: Connection,
+     caller_agency_id: str,
+     status_filter: str | None = None,
+     search_term: str | None = None,
+ ) -> list[dict[str, Any]]:
+-    """M1 vulnerable baseline: interpolates filter inputs directly into SQL."""
+-    clauses: list[str] = []
+-    if status_filter:
+-        clauses.append(f"status = '{status_filter}'")
+-    if search_term:
+-        clauses.append(f"deal_name ILIKE '%{search_term}%'")
+-    if not clauses:
+-        clauses.append(f"agency_id = '{caller_agency_id}'")
+-    where_sql = " AND ".join(clauses)
++    """Return deals scoped strictly to caller_agency_id using bound parameters."""
++    params: dict[str, Any] = {"agency_id": caller_agency_id}
++    predicates = ["agency_id = :agency_id"]
++
++    if status_filter is not None and status_filter != "":
++        if status_filter not in VALID_DEAL_STATUSES:
++            return []
++        predicates.append("status = :status_filter")
++        params["status_filter"] = status_filter
++
++    if search_term is not None and search_term != "":
++        escaped = search_term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
++        predicates.append("deal_name ILIKE :search_pattern ESCAPE '\\'")
++        params["search_pattern"] = f"%{escaped}%"
++
+     sql = (
+         "SELECT deal_id, agency_id, deal_name, segment_code, floor_cpm_usd, "
+-        f"daily_cap_usd, pacing_multiplier, status, beacon_url FROM deals WHERE {where_sql} "
+-        "ORDER BY deal_id"
++        "daily_cap_usd, pacing_multiplier, status, beacon_url "
++        f"FROM deals WHERE {' AND '.join(predicates)} ORDER BY deal_id"
+     )
+-    rows = conn.execute(text(sql)).mappings().all()
++    rows = conn.execute(text(sql), params).mappings().all()
+     return [dict(r) for r in rows]
+ 
+ 
+ def get_deal(
+     conn: Connection,
+-    caller_agency_id: str,  # noqa: ARG001
++    caller_agency_id: str,
+     deal_id: str,
+-    clock: VirtualClock | None = None,  # noqa: ARG001
++    clock: VirtualClock | None = None,
+ ) -> dict[str, Any]:
+-    """M1 vulnerable baseline: fetches any deal_id without agency ownership check."""
++    """Fetch a single deal while enforcing strict agency ownership."""
+     row = conn.execute(
+         text(
+             """
+@@ -67,48 +96,64 @@
+     ).mappings().first()
+     if row is None:
+         raise KeyError(f"deal not found: {deal_id}")
++    if str(row["agency_id"]) != caller_agency_id:
++        _record_acl_denial(conn, caller_agency_id, deal_id, "cross_agency_deal_read", clock)
++        raise AgencyAccessDenied(f"agency {caller_agency_id} cannot access deal {deal_id}")
+     return dict(row)
+ 
+ 
+ def update_deal_pacing(
+     conn: Connection,
+-    caller_agency_id: str,  # noqa: ARG001
++    caller_agency_id: str,
+     deal_id: str,
+     pacing_multiplier: Decimal | str | float,
+     daily_cap_usd: Decimal | str | float | None = None,
+-    clock: VirtualClock | None = None,  # noqa: ARG001
++    clock: VirtualClock | None = None,
+ ) -> dict[str, Any]:
+-    """M1 vulnerable baseline: updates any deal pacing without ACL or bounds check."""
++    """Update pacing for an agency-owned deal with bounds validation and audit logging."""
++    existing = get_deal(conn, caller_agency_id, deal_id, clock=clock)
+     pacing_dec = q4(pacing_multiplier)
+-    if daily_cap_usd is not None:
+-        cap_dec = q4(daily_cap_usd)
+-        row = conn.execute(
+-            text(
+-                """
+-                UPDATE deals
+-                SET pacing_multiplier = :pacing, daily_cap_usd = :cap
+-                WHERE deal_id = :deal_id
+-                RETURNING deal_id, agency_id, deal_name, segment_code, floor_cpm_usd,
+-                          daily_cap_usd, pacing_multiplier, status, beacon_url
+-                """
+-            ),
+-            {"pacing": pacing_dec, "cap": cap_dec, "deal_id": deal_id},
+-        ).mappings().first()
+-    else:
+-        row = conn.execute(
+-            text(
+-                """
+-                UPDATE deals
+-                SET pacing_multiplier = :pacing
+-                WHERE deal_id = :deal_id
+-                RETURNING deal_id, agency_id, deal_name, segment_code, floor_cpm_usd,
+-                          daily_cap_usd, pacing_multiplier, status, beacon_url
+-                """
+-            ),
+-            {"pacing": pacing_dec, "deal_id": deal_id},
+-        ).mappings().first()
++    if pacing_dec <= Decimal("0.0000") or pacing_dec > MAX_PACING_MULTIPLIER:
++        raise InvalidDealPacingError(
++            f"pacing_multiplier must be in (0, {MAX_PACING_MULTIPLIER}], got {pacing_dec}"
++        )
++
++    cap_dec = q4(daily_cap_usd) if daily_cap_usd is not None else q4(existing["daily_cap_usd"])
++    if cap_dec <= Decimal("0.0000"):
++        raise InvalidDealPacingError(f"daily_cap_usd must be positive, got {cap_dec}")
++
++    row = conn.execute(
++        text(
++            """
++            UPDATE deals
++            SET pacing_multiplier = :pacing, daily_cap_usd = :cap
++            WHERE deal_id = :deal_id AND agency_id = :agency_id
++            RETURNING deal_id, agency_id, deal_name, segment_code, floor_cpm_usd,
++                      daily_cap_usd, pacing_multiplier, status, beacon_url
++            """
++        ),
++        {
++            "pacing": pacing_dec,
++            "cap": cap_dec,
++            "deal_id": deal_id,
++            "agency_id": caller_agency_id,
++        },
++    ).mappings().first()
+     if row is None:
+-        raise KeyError(f"deal not found: {deal_id}")
++        raise AgencyAccessDenied(f"agency {caller_agency_id} cannot update deal {deal_id}")
++
++    compliance_log.append_event(
++        conn,
++        agency_id=caller_agency_id,
++        actor=caller_agency_id,
++        action="DEAL_PACING_UPDATE",
++        resource_id=deal_id,
++        payload={
++            "daily_cap_usd": str(cap_dec),
++            "pacing_multiplier": str(pacing_dec),
++        },
++        clock=clock,
++    )
+     return dict(row)
+ 
+ 
+@@ -116,10 +161,16 @@
+     conn: Connection,
+     caller_agency_id: str,
+     target_agency_id: str | None = None,
+-    clock: VirtualClock | None = None,  # noqa: ARG001
++    clock: VirtualClock | None = None,
+ ) -> dict[str, Any]:
+-    """M1 vulnerable baseline: permits querying any target_agency_id without ACL."""
++    """Return exact Decimal(18,4) spend rollups strictly for caller_agency_id."""
+     aid = target_agency_id or caller_agency_id
++    if aid != caller_agency_id:
++        _record_acl_denial(conn, caller_agency_id, f"agency:{aid}", "cross_agency_spend_read", clock)
++        raise AgencyAccessDenied(
++            f"agency {caller_agency_id} cannot read spend summary for {aid}"
++        )
++
+     rollup = conn.execute(
+         text(
+             """
+@@ -129,7 +180,7 @@
+             WHERE agency_id = :aid
+             """
+         ),
+-        {"aid": aid},
++        {"aid": caller_agency_id},
+     ).mappings().one()
+     live = conn.execute(
+         text(
+@@ -140,13 +191,17 @@
+             WHERE agency_id = :aid
+             """
+         ),
+-        {"aid": aid},
++        {"aid": caller_agency_id},
+     ).mappings().one()
++
++    rollup_spend = q4(rollup["total_spend_usd"])
++    live_spend = q4(live["live_spend_usd"])
+     return {
+-        "agency_id": aid,
++        "agency_id": caller_agency_id,
+         "won_impressions": int(rollup["won_impressions"]),
+-        "total_spend_usd": q4(rollup["total_spend_usd"]),
++        "total_spend_usd": rollup_spend,
+         "live_won_impressions": int(live["live_won"]),
+-        "live_spend_usd": q4(live["live_spend_usd"]),
+-        "reconciled": q4(rollup["total_spend_usd"]) == q4(live["live_spend_usd"]),
++        "live_spend_usd": live_spend,
++        "reconciled": rollup_spend == live_spend
++        and int(rollup["won_impressions"]) == int(live["live_won"]),
+     }

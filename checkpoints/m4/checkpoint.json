@@ -1,0 +1,6 @@
+{
+  "milestone_id": "m4",
+  "name": "Beacon SSRF Guard & Append-Only SHA-256 Compliance Audit Chain",
+  "depends_on": ["m3"],
+  "patch": "checkpoints/m4/m4_ssrf_audit.patch"
+}

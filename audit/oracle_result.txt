@@ -1,0 +1,16 @@
+ Container ch17213-db-1 Running 
+ Container ch17213-db-1 Waiting 
+ Container ch17213-db-1 Healthy 
+ Container ch17213-app-run-519546f26b5b Creating 
+ Container ch17213-app-run-519546f26b5b Created 
+patching file environment/app/deal_acl.py
+patching file environment/app/privacy_gate.py
+patching file environment/app/subject_scrub.py
+patching file environment/app/beacon_client.py
+patching file environment/app/compliance_log.py
+Applied reference hardening patch to /workspace.
+Installed compliance_audit_log append-only guard.
+All checks passed!
+.......                                                                  [100%]
+7 passed in 12.48s
+ORACLE_EXIT_CODE=0

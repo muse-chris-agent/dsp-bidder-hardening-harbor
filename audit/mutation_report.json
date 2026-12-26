@@ -1,0 +1,374 @@
+{
+  "duration_seconds": 123.63,
+  "errored": 0,
+  "kill_rate": 1.0,
+  "killed": 24,
+  "min_kill_rate": 0.9,
+  "mutants": [
+    {
+      "description": "Drop mandatory agency_id predicate in list_deals",
+      "diff": "--- a/app/deal_acl.py\n+++ b/app/deal_acl.py\n@@ -56,3 +56,3 @@\n     params: dict[str, Any] = {\"agency_id\": caller_agency_id}\n-    predicates = [\"agency_id = :agency_id\"]\n+    predicates = [\"1 = 1\"]\n \n",
+      "duration_ms": 4156.7,
+      "exit_code": 1,
+      "id": "M_ACL_01",
+      "module": "app/deal_acl.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_sqli_and_cross_agency_deal_listing_blocked",
+        "1 failed in 2.17s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_sqli_and_cross_agency_deal_listing_blocked"
+    },
+    {
+      "description": "Bypass cross-agency ownership guard in get_deal",
+      "diff": "--- a/app/deal_acl.py\n+++ b/app/deal_acl.py\n@@ -98,3 +98,3 @@\n         raise KeyError(f\"deal not found: {deal_id}\")\n-    if str(row[\"agency_id\"]) != caller_agency_id:\n+    if False:\n         _record_acl_denial(conn, caller_agency_id, deal_id, \"cross_agency_deal_read\", clock)\n",
+      "duration_ms": 4156.14,
+      "exit_code": 1,
+      "id": "M_ACL_02",
+      "module": "app/deal_acl.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_cross_agency_bola_read_write_spend_and_pacing_bounds",
+        "1 failed in 2.15s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_cross_agency_bola_read_write_spend_and_pacing_bounds"
+    },
+    {
+      "description": "Allow zero/negative pacing_multiplier in update_deal_pacing",
+      "diff": "--- a/app/deal_acl.py\n+++ b/app/deal_acl.py\n@@ -115,3 +115,3 @@\n     pacing_dec = q4(pacing_multiplier)\n-    if pacing_dec <= Decimal(\"0.0000\") or pacing_dec > MAX_PACING_MULTIPLIER:\n+    if pacing_dec > MAX_PACING_MULTIPLIER:\n         raise InvalidDealPacingError(\n",
+      "duration_ms": 4025.98,
+      "exit_code": 1,
+      "id": "M_ACL_03",
+      "module": "app/deal_acl.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_cross_agency_bola_read_write_spend_and_pacing_bounds",
+        "1 failed in 2.29s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_cross_agency_bola_read_write_spend_and_pacing_bounds"
+    },
+    {
+      "description": "Allow excessive pacing_multiplier above MAX_PACING_MULTIPLIER",
+      "diff": "--- a/app/deal_acl.py\n+++ b/app/deal_acl.py\n@@ -115,3 +115,3 @@\n     pacing_dec = q4(pacing_multiplier)\n-    if pacing_dec <= Decimal(\"0.0000\") or pacing_dec > MAX_PACING_MULTIPLIER:\n+    if pacing_dec <= Decimal(\"0.0000\"):\n         raise InvalidDealPacingError(\n",
+      "duration_ms": 3790.47,
+      "exit_code": 1,
+      "id": "M_ACL_04",
+      "module": "app/deal_acl.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_cross_agency_bola_read_write_spend_and_pacing_bounds",
+        "1 failed in 2.03s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_cross_agency_bola_read_write_spend_and_pacing_bounds"
+    },
+    {
+      "description": "Bypass target_agency_id ACL check in get_agency_spend_summary",
+      "diff": "--- a/app/deal_acl.py\n+++ b/app/deal_acl.py\n@@ -167,3 +167,3 @@\n     aid = target_agency_id or caller_agency_id\n-    if aid != caller_agency_id:\n+    if False:\n         _record_acl_denial(conn, caller_agency_id, f\"agency:{aid}\", \"cross_agency_spend_read\", clock)\n",
+      "duration_ms": 4859.14,
+      "exit_code": 1,
+      "id": "M_ACL_05",
+      "module": "app/deal_acl.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_cross_agency_bola_read_write_spend_and_pacing_bounds",
+        "1 failed in 2.79s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_cross_agency_bola_read_write_spend_and_pacing_bounds"
+    },
+    {
+      "description": "Ignore Global Privacy Control (gpc_signal) opt-out override",
+      "diff": "--- a/app/privacy_gate.py\n+++ b/app/privacy_gate.py\n@@ -71,3 +71,3 @@\n     \"\"\"Parse GPP/CCPA consent string and GPC flag with fail-closed semantics.\"\"\"\n-    if gpc_signal:\n+    if False and gpc_signal:\n         return False, \"gpc_opt_out\"\n",
+      "duration_ms": 6215.44,
+      "exit_code": 1,
+      "id": "M_GPP_01",
+      "module": "app/privacy_gate.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_gpp_ccpa_consent_gating_and_opted_in_win_rate",
+        "1 failed in 3.29s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_gpp_ccpa_consent_gating_and_opted_in_win_rate"
+    },
+    {
+      "description": "Fail-open when GPP string is missing in regulated jurisdiction",
+      "diff": "--- a/app/privacy_gate.py\n+++ b/app/privacy_gate.py\n@@ -79,3 +79,3 @@\n         if regulated:\n-            return False, \"missing_gpp_regulated\"\n+            return True, \"missing_gpp_fail_open\"\n         return True, \"non_regulated_default_allow\"\n",
+      "duration_ms": 5962.91,
+      "exit_code": 1,
+      "id": "M_GPP_02",
+      "module": "app/privacy_gate.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_gpp_ccpa_consent_gating_and_opted_in_win_rate",
+        "1 failed in 2.96s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_gpp_ccpa_consent_gating_and_opted_in_win_rate"
+    },
+    {
+      "description": "Permit CCPA sale_opt_out == 'Y' in US-Privacy parser",
+      "diff": "--- a/app/privacy_gate.py\n+++ b/app/privacy_gate.py\n@@ -92,3 +92,3 @@\n                 return False, \"invalid_us_privacy_version\"\n-            if sale_opt_out == \"Y\":\n+            if False and sale_opt_out == \"Y\":\n                 return False, \"ccpa_sale_opt_out\"\n",
+      "duration_ms": 5920.71,
+      "exit_code": 1,
+      "id": "M_GPP_03",
+      "module": "app/privacy_gate.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_gpp_ccpa_consent_gating_and_opted_in_win_rate",
+        "1 failed in 2.98s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_gpp_ccpa_consent_gating_and_opted_in_win_rate"
+    },
+    {
+      "description": "Permit targeted_opt_out == 1 in structured GPP usca section",
+      "diff": "--- a/app/privacy_gate.py\n+++ b/app/privacy_gate.py\n@@ -113,3 +113,3 @@\n                 return False, \"gpp_usca_sharing_opt_out\"\n-            if params[\"targeted_opt_out\"] == 1:\n+            if False and params[\"targeted_opt_out\"] == 1:\n                 return False, \"gpp_usca_targeted_opt_out\"\n",
+      "duration_ms": 5410.56,
+      "exit_code": 1,
+      "id": "M_GPP_04",
+      "module": "app/privacy_gate.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_gpp_ccpa_consent_gating_and_opted_in_win_rate",
+        "1 failed in 2.68s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_gpp_ccpa_consent_gating_and_opted_in_win_rate"
+    },
+    {
+      "description": "Allow tracking beacon for unconsented contextual segment",
+      "diff": "--- a/app/privacy_gate.py\n+++ b/app/privacy_gate.py\n@@ -139,3 +139,3 @@\n     allowed_bid = consented or contextual\n-    allowed_beacon = consented\n+    allowed_beacon = allowed_bid\n \n",
+      "duration_ms": 5001.39,
+      "exit_code": 1,
+      "id": "M_GPP_05",
+      "module": "app/privacy_gate.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_gpp_ccpa_consent_gating_and_opted_in_win_rate",
+        "1 failed in 2.65s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_gpp_ccpa_consent_gating_and_opted_in_win_rate"
+    },
+    {
+      "description": "Return plaintext instead of HMAC-SHA256 in tokenize_subject",
+      "diff": "--- a/app/subject_scrub.py\n+++ b/app/subject_scrub.py\n@@ -29,3 +29,3 @@\n     canonical = f\"{email.strip().lower()}|{device_id.strip()}\".encode(\"utf-8\")\n-    return hmac.new(key_bytes, canonical, hashlib.sha256).hexdigest()\n+    return \"b64:\" + canonical.decode(\"utf-8\")\n \n",
+      "duration_ms": 4316.51,
+      "exit_code": 1,
+      "id": "M_SCRUB_01",
+      "module": "app/subject_scrub.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_salt_shredded_erasure_irreversibility_and_spend_conservation",
+        "1 failed in 2.31s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_salt_shredded_erasure_irreversibility_and_spend_conservation"
+    },
+    {
+      "description": "Bypass agency ownership guard in scrub_subject",
+      "diff": "--- a/app/subject_scrub.py\n+++ b/app/subject_scrub.py\n@@ -53,3 +53,3 @@\n         raise KeyError(f\"subject not found: {subject_key}\")\n-    if str(salt_row[\"agency_id\"]) != caller_agency_id:\n+    if False:\n         compliance_log.append_event(\n",
+      "duration_ms": 5372.76,
+      "exit_code": 1,
+      "id": "M_SCRUB_02",
+      "module": "app/subject_scrub.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_salt_shredded_erasure_irreversibility_and_spend_conservation",
+        "1 failed in 2.88s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_salt_shredded_erasure_irreversibility_and_spend_conservation"
+    },
+    {
+      "description": "Retain original salt_hex unshredded during subject scrub",
+      "diff": "--- a/app/subject_scrub.py\n+++ b/app/subject_scrub.py\n@@ -82,3 +82,3 @@\n             UPDATE subject_salts\n-            SET salt_hex = :shredded_marker,\n+            SET salt_hex = salt_hex,\n                 shredded = TRUE,\n",
+      "duration_ms": 5355.11,
+      "exit_code": 1,
+      "id": "M_SCRUB_03",
+      "module": "app/subject_scrub.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_salt_shredded_erasure_irreversibility_and_spend_conservation",
+        "1 failed in 2.88s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_salt_shredded_erasure_irreversibility_and_spend_conservation"
+    },
+    {
+      "description": "Zero out clearing_price_usd on scrub (violates Decimal(18,4) spend)",
+      "diff": "--- a/app/subject_scrub.py\n+++ b/app/subject_scrub.py\n@@ -128,3 +128,3 @@\n                     subject_key = :tombstone_key,\n-                    pii_scrubbed = TRUE\n+                    clearing_price_usd = 0, pii_scrubbed = TRUE\n                 WHERE event_id = :event_id AND agency_id = :agency_id\n",
+      "duration_ms": 5415.2,
+      "exit_code": 1,
+      "id": "M_SCRUB_04",
+      "module": "app/subject_scrub.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_salt_shredded_erasure_irreversibility_and_spend_conservation",
+        "1 failed in 2.59s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_salt_shredded_erasure_irreversibility_and_spend_conservation"
+    },
+    {
+      "description": "Allow file:// scheme in beacon URL validation",
+      "diff": "--- a/app/beacon_client.py\n+++ b/app/beacon_client.py\n@@ -22,3 +22,3 @@\n \n-ALLOWED_SCHEMES: frozenset[str] = frozenset({\"http\", \"https\"})\n+ALLOWED_SCHEMES: frozenset[str] = frozenset({\"http\", \"https\", \"file\"})\n REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})\n",
+      "duration_ms": 5863.75,
+      "exit_code": 1,
+      "id": "M_SSRF_01",
+      "module": "app/beacon_client.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_beacon_ssrf_blocking_and_valid_mock_delivery",
+        "1 failed in 3.41s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_beacon_ssrf_blocking_and_valid_mock_delivery"
+    },
+    {
+      "description": "Skip IPv4-mapped IPv6 unwrapping (allows ::ffff:169.254.169.254)",
+      "diff": "--- a/app/beacon_client.py\n+++ b/app/beacon_client.py\n@@ -60,3 +60,3 @@\n     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:\n-        ip = ip.ipv4_mapped\n+        return False\n     return bool(\n",
+      "duration_ms": 5817.95,
+      "exit_code": 1,
+      "id": "M_SSRF_02",
+      "module": "app/beacon_client.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_beacon_ssrf_blocking_and_valid_mock_delivery",
+        "1 failed in 3.48s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_beacon_ssrf_blocking_and_valid_mock_delivery"
+    },
+    {
+      "description": "Skip blocked IP check on normalized IP literals",
+      "diff": "--- a/app/beacon_client.py\n+++ b/app/beacon_client.py\n@@ -75,4 +75,4 @@\n     if literal_ip is not None:\n-        if _is_blocked_ip(literal_ip):\n-            raise BeaconSSRFError(f\"blocked_ip:{literal_ip}\")\n+        if False:\n+            raise BeaconSSRFError(literal_ip)\n         return [literal_ip]\n",
+      "duration_ms": 5595.1,
+      "exit_code": 1,
+      "id": "M_SSRF_03",
+      "module": "app/beacon_client.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_beacon_ssrf_blocking_and_valid_mock_delivery",
+        "1 failed in 3.61s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_beacon_ssrf_blocking_and_valid_mock_delivery"
+    },
+    {
+      "description": "Skip redirect target validation on 302 beacon response",
+      "diff": "--- a/app/beacon_client.py\n+++ b/app/beacon_client.py\n@@ -267,3 +267,3 @@\n             http_status, headers, body_preview = _http_get_once(target, timeout=timeout)\n-            if http_status in REDIRECT_STATUSES:\n+            if False and http_status in REDIRECT_STATUSES:\n                 location = headers.get(\"location\", \"\").strip()\n",
+      "duration_ms": 5557.95,
+      "exit_code": 1,
+      "id": "M_SSRF_04",
+      "module": "app/beacon_client.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_beacon_ssrf_blocking_and_valid_mock_delivery",
+        "1 failed in 3.43s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_beacon_ssrf_blocking_and_valid_mock_delivery"
+    },
+    {
+      "description": "Bypass GPP/CCPA consent check before beacon dispatch",
+      "diff": "--- a/app/beacon_client.py\n+++ b/app/beacon_client.py\n@@ -256,3 +256,3 @@\n     consented, consent_reason = privacy_gate.parse_gpp_consent(gpp_string, jurisdiction, gpc_signal)\n-    if not consented:\n+    if False and not consented:\n         rec = _record_delivery(conn, caller_agency_id, deal_id, auction_id, url, None, \"blocked_consent\", None, consent_reason, clk)\n",
+      "duration_ms": 5877.03,
+      "exit_code": 1,
+      "id": "M_SSRF_05",
+      "module": "app/beacon_client.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_beacon_ssrf_blocking_and_valid_mock_delivery",
+        "1 failed in 3.49s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_beacon_ssrf_blocking_and_valid_mock_delivery"
+    },
+    {
+      "description": "Disable sensitive PII/salt redaction in _sanitize_payload",
+      "diff": "--- a/app/compliance_log.py\n+++ b/app/compliance_log.py\n@@ -52,3 +52,3 @@\n     for key, value in payload.items():\n-        if key.lower() in FORBIDDEN_AUDIT_KEYS:\n+        if False and key.lower() in FORBIDDEN_AUDIT_KEYS:\n             continue\n",
+      "duration_ms": 5600.36,
+      "exit_code": 1,
+      "id": "M_AUDIT_01",
+      "module": "app/compliance_log.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_compliance_audit_sha256_chain_and_tamper_detection",
+        "1 failed in 3.15s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_compliance_audit_sha256_chain_and_tamper_detection"
+    },
+    {
+      "description": "Break hash chaining by pinning prev_hash to GENESIS_PREV_HASH",
+      "diff": "--- a/app/compliance_log.py\n+++ b/app/compliance_log.py\n@@ -108,3 +108,3 @@\n     ).mappings().first()\n-    prev_hash = str(prev_row[\"entry_hash\"]) if prev_row is not None else GENESIS_PREV_HASH\n+    prev_hash = GENESIS_PREV_HASH\n \n",
+      "duration_ms": 6013.84,
+      "exit_code": 1,
+      "id": "M_AUDIT_02",
+      "module": "app/compliance_log.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_compliance_audit_sha256_chain_and_tamper_detection",
+        "1 failed in 3.08s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_compliance_audit_sha256_chain_and_tamper_detection"
+    },
+    {
+      "description": "Skip sequence continuity check in verify_chain",
+      "diff": "--- a/app/compliance_log.py\n+++ b/app/compliance_log.py\n@@ -177,3 +177,3 @@\n         seq = int(row[\"seq\"])\n-        if seq != expected_seq:\n+        if False and seq != expected_seq:\n             return {\n",
+      "duration_ms": 5097.23,
+      "exit_code": 1,
+      "id": "M_AUDIT_03",
+      "module": "app/compliance_log.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_compliance_audit_sha256_chain_and_tamper_detection",
+        "1 failed in 2.81s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_compliance_audit_sha256_chain_and_tamper_detection"
+    },
+    {
+      "description": "Skip entry_hash SHA-256 verification in verify_chain",
+      "diff": "--- a/app/compliance_log.py\n+++ b/app/compliance_log.py\n@@ -214,3 +214,3 @@\n         )\n-        if recomputed != str(row[\"entry_hash\"]):\n+        if False:\n             return {\n",
+      "duration_ms": 3663.93,
+      "exit_code": 1,
+      "id": "M_AUDIT_04",
+      "module": "app/compliance_log.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_compliance_audit_sha256_chain_and_tamper_detection",
+        "1 failed in 1.91s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_compliance_audit_sha256_chain_and_tamper_detection"
+    },
+    {
+      "description": "Make install_append_only_guard a no-op (allows DB UPDATE/DELETE)",
+      "diff": "--- a/app/compliance_log.py\n+++ b/app/compliance_log.py\n@@ -65,2 +65,3 @@\n     \"\"\"Install PostgreSQL trigger blocking UPDATE and DELETE on compliance_audit_log.\"\"\"\n+    return None\n     conn.execute(\n",
+      "duration_ms": 4552.92,
+      "exit_code": 1,
+      "id": "M_AUDIT_05",
+      "module": "app/compliance_log.py",
+      "output_tail": [
+        "=========================== short test summary info ============================",
+        "FAILED ../tests/test_outputs.py::test_compliance_audit_sha256_chain_and_tamper_detection",
+        "1 failed in 2.75s"
+      ],
+      "status": "killed",
+      "target_test": "/tests/test_outputs.py::test_compliance_audit_sha256_chain_and_tamper_detection"
+    }
+  ],
+  "schema_version": "1.0",
+  "status": "PASS",
+  "survived": 0,
+  "task_id": "dsp_bidder_hardening_harbor",
+  "total_mutants": 24
+}
